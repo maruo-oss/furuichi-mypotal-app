@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <base target="_top">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>社内マイポータル</title>
+  <?!= include('Styles') ?>
+</head>
+<body>
+
+  <!-- ===== 未ログイン: ログイン画面 ===== -->
+  <section id="loginSection" class="hidden">
+    <div class="login-wrap">
+      <div class="login-card">
+        <div class="login-icon">🏢</div>
+        <h1 class="brand-lg">社内マイポータル</h1>
+        <p class="muted">社員ID と パスワードを入力してください。</p>
+        <form id="loginForm" autocomplete="on">
+          <label>社員ID<input type="text" id="loginId" autocomplete="username" required></label>
+          <label>パスワード<input type="password" id="loginPw" autocomplete="current-password" required></label>
+          <button type="submit" class="primary block" id="loginSubmit">ログイン</button>
+          <div class="error-text" id="loginError"></div>
+        </form>
+        <div class="login-extra">
+          <button type="button" class="link-btn" id="openResetBtn">パスワードをお忘れの方はこちら</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===== モーダル: パスワードリセット ===== -->
+  <div id="resetModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-body">
+      <h3>パスワードリセット</h3>
+      <p class="muted">社員IDを入力してください。<br>登録メールアドレス宛に一時パスワードを送信します。</p>
+      <label>社員ID<input type="text" id="resetId" autocomplete="off"></label>
+      <div class="modal-actions">
+        <button class="primary" id="resetSubmit">一時パスワードを送信</button>
+        <button class="ghost" id="resetCancel">キャンセル</button>
+      </div>
+      <div class="error-text" id="resetError"></div>
+    </div>
+  </div>
+
+  <!-- ===== ログイン済み: ポータル ===== -->
+  <section id="portalSection" class="hidden">
+    <header class="topbar">
+      <button class="menu-btn" id="menuBtn" aria-label="メニュー">☰</button>
+      <h1 class="brand">🏢 マイポータル</h1>
+      <div class="user-area">
+        <span id="userBadge"></span>
+        <button class="link-btn" id="logoutBtn">ログアウト</button>
+      </div>
+    </header>
+
+    <div class="layout">
+      <nav id="sidebar" class="sidebar">
+        <ul>
+          <li><button class="nav-btn active" data-view="top"><span>👤</span> マイページ</button></li>
+          <li><button class="nav-btn" data-view="request"><span>💬</span> 要望・改善</button></li>
+          <li><button class="nav-btn" data-view="help"><span>📅</span> ヘルプ募集</button></li>
+          <li><button class="nav-btn" data-view="notice"><span>📢</span> お知らせ</button></li>
+          <li><button class="nav-btn" data-view="docs"><span>📋</span> 提出書類</button></li>
+        </ul>
+      </nav>
+
+      <main id="viewRoot" class="viewroot">
+
+        <!-- ① Top画面 -->
+        <div id="view-top" class="view active">
+          <!-- ヒーロー: 時間帯による挨拶 -->
+          <div class="hero-card">
+            <div class="hero-greeting" id="heroGreeting">こんにちは</div>
+            <h2 class="hero-name" id="heroName">-</h2>
+            <div class="hero-meta">
+              <span class="hero-chip" id="heroJobType">-</span>
+              <span class="hero-chip" id="heroStoreName">-</span>
+            </div>
+          </div>
+
+          <!-- 未提出バッジ（条件付き表示） -->
+          <div id="pendingDocBadge" class="hidden pending-badge" role="button">
+            📋 未提出の書類が <strong><span id="pendingDocCount">0</span></strong> 件あります
+          </div>
+
+          <!-- プロフィール詳細 -->
+          <div class="card profile-card" id="profileCard">
+            <div class="profile-avatar" id="profileAvatar">👤</div>
+            <div class="profile-body">
+              <h3>あなたの基本情報</h3>
+              <div class="profile-list">
+                <div class="profile-row"><span class="icon">📛</span><span class="label">氏名</span><span class="value" id="p-fullName">-</span></div>
+                <div class="profile-row"><span class="icon">🎂</span><span class="label">生年月日</span><span class="value" id="p-birthDate">-</span></div>
+                <div class="profile-row"><span class="icon">🏪</span><span class="label">所属店舗</span><span class="value" id="p-storeName">-</span></div>
+                <div class="profile-row"><span class="icon">💼</span><span class="label">役職</span><span class="value" id="p-jobType">-</span></div>
+                <div class="profile-row"><span class="icon">✉️</span><span class="label">メール</span><span class="value" id="p-email">-</span></div>
+                <div class="profile-row"><span class="icon">📆</span><span class="label">入社日</span><span class="value" id="p-hireDate">-</span></div>
+              </div>
+              <p class="muted small">※ 内容の変更は管理者までご依頼ください</p>
+              <button class="ghost" id="openPwChange">🔒 パスワードを変更する</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- ② 要望・改善 -->
+        <div id="view-request" class="view">
+          <div class="view-header"><h2>💬 会社への要望・改善</h2></div>
+          <div class="card">
+            <p>
+              会社に改善してほしいこと、こんなのあったらいいな、の要望を
+              <strong>完全匿名</strong>で投稿できます。<br>
+              投稿内容は社長のみが確認します。気軽に投稿してください。
+            </p>
+            <div id="formFrame" class="form-frame"><div class="muted">読み込み中...</div></div>
+            <div class="form-fallback">
+              フォームが表示されない場合は
+              <a id="formOpenLink" href="#" target="_blank" rel="noopener">こちら</a>
+              から別タブで開いてください。
+            </div>
+          </div>
+        </div>
+
+        <!-- ③ ヘルプ募集 -->
+        <div id="view-help" class="view">
+          <div class="view-header">
+            <h2>📅 ヘルプ募集カレンダー</h2>
+            <div class="header-actions">
+              <button class="ghost" id="helpReloadBtn">🔄 更新</button>
+              <button class="primary hidden" id="helpNewBtn">＋ 新規募集</button>
+            </div>
+          </div>
+          <div class="card hidden" id="helpForm">
+            <h3>ヘルプ募集を投稿</h3>
+            <label>店舗
+              <select id="helpStore"></select>
+            </label>
+            <label>必要日 <input type="date" id="helpDate"></label>
+            <div class="time-row">
+              <label>開始時刻 <input type="time" id="helpStartTime"></label>
+              <label>終了時刻 <input type="time" id="helpEndTime"></label>
+            </div>
+            <label>必要人数 <input type="number" id="helpRequiredCount" min="1" value="1"></label>
+            <label>内容 <textarea id="helpDescription" rows="3" placeholder="応援してほしい業務など"></textarea></label>
+            <div class="row-gap">
+              <button class="primary" id="helpSubmit">投稿する</button>
+              <button class="ghost" id="helpCancel">キャンセル</button>
+            </div>
+            <div class="error-text" id="helpError"></div>
+          </div>
+          <div id="myHelpStatus" class="my-help-status hidden"></div>
+          <div id="helpCalendar" class="help-calendar"></div>
+        </div>
+
+        <!-- ヘルプ募集: 日付別詳細モーダル -->
+        <div id="helpDayModal" class="modal hidden" role="dialog" aria-modal="true">
+          <div class="modal-body wide">
+            <button class="close-x" id="helpDayClose" aria-label="閉じる">×</button>
+            <h3 id="helpDayTitle">この日の募集</h3>
+            <div id="helpDayList"></div>
+          </div>
+        </div>
+
+        <!-- ④ お知らせ -->
+        <div id="view-notice" class="view">
+          <div class="view-header">
+            <h2>📢 社内お知らせ</h2>
+            <button class="primary hidden" id="noticeNewBtn">＋ 新規投稿</button>
+          </div>
+          <div class="card hidden" id="noticeForm">
+            <h3 id="noticeFormTitle">お知らせを投稿</h3>
+            <label>タイトル <input type="text" id="noticeTitle"></label>
+            <label>本文 <textarea id="noticeBody" rows="6"></textarea></label>
+            <label>公開範囲
+              <select id="noticeScope"><option value="all">全社</option></select>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="noticePinned">
+              <span>★ 重要としてピン留め（一覧上部に固定表示）</span>
+            </label>
+            <div class="row-gap">
+              <button class="primary" id="noticeSubmit">投稿する</button>
+              <button class="ghost" id="noticeCancel">キャンセル</button>
+            </div>
+            <div class="error-text" id="noticeError"></div>
+          </div>
+          <div id="noticeList" class="card-grid"></div>
+        </div>
+
+        <!-- ⑤ 提出書類 -->
+        <div id="view-docs" class="view">
+          <div class="view-header">
+            <h2>📋 提出書類</h2>
+            <button class="primary hidden" id="docNewBtn">＋ 書類を追加</button>
+          </div>
+
+          <!-- 管理者向け: 書類マスタフォーム -->
+          <div class="card hidden" id="docForm">
+            <h3 id="docFormTitle">書類を追加</h3>
+            <label>書類名 <input type="text" id="docName"></label>
+            <label>説明・備考 <textarea id="docDescription" rows="2"></textarea></label>
+            <label>提出期限 <input type="date" id="docDueDate"></label>
+            <div class="form-label">対象役職（チェックを入れた役職が提出対象）</div>
+            <div id="docTargetJobTypes" class="jobtype-checks"></div>
+            <label class="checkbox-row">
+              <input type="checkbox" id="docActive" checked>
+              <span>有効（OFFにすると一覧から非表示）</span>
+            </label>
+            <div class="row-gap">
+              <button class="primary" id="docSubmit">登録する</button>
+              <button class="ghost" id="docCancel">キャンセル</button>
+            </div>
+            <div class="error-text" id="docError"></div>
+          </div>
+
+          <!-- 一般社員ビュー: 自分の提出状況 -->
+          <div id="myDocsArea"></div>
+
+          <!-- 管理者ビュー: 提出状況マトリクス -->
+          <div id="docMatrixArea"></div>
+        </div>
+
+      </main>
+    </div>
+  </section>
+
+  <!-- ===== モーダル: パスワード変更 ===== -->
+  <div id="pwModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-body">
+      <h3 id="pwModalTitle">パスワード変更</h3>
+      <p id="pwModalMsg" class="muted">初回ログインのため、パスワードを変更してください。</p>
+      <label>現在のパスワード<input type="password" id="pwCurrent"></label>
+      <label>新しいパスワード（8文字以上）<input type="password" id="pwNew"></label>
+      <label>新しいパスワード（確認）<input type="password" id="pwNew2"></label>
+      <div class="modal-actions">
+        <button class="primary" id="pwSubmit">変更する</button>
+        <button class="ghost" id="pwCancel">閉じる</button>
+      </div>
+      <div class="error-text" id="pwError"></div>
+    </div>
+  </div>
+
+  <!-- ===== モーダル: お知らせ詳細 ===== -->
+  <div id="noticeModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-body wide">
+      <button class="close-x" id="noticeClose" aria-label="閉じる">×</button>
+      <div id="noticeDetail"></div>
+    </div>
+  </div>
+
+  <!-- ===== モーダル: 立候補者一覧 ===== -->
+  <div id="helpAppsModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-body wide">
+      <button class="close-x" id="helpAppsClose" aria-label="閉じる">×</button>
+      <h3>立候補者一覧</h3>
+      <div id="helpAppsList"></div>
+    </div>
+  </div>
+
+  <!-- ===== モーダル: 画像ライトボックス ===== -->
+  <div id="imageLightbox" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="lightbox-body">
+      <button class="close-x" id="lightboxClose" aria-label="閉じる">×</button>
+      <img id="lightboxImg" alt="">
+    </div>
+  </div>
+
+  <!-- ===== トースト ===== -->
+  <div id="toast" class="toast hidden"></div>
+
+  <?!= include('Client') ?>
+</body>
+</html>

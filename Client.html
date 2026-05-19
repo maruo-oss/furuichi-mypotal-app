@@ -1,0 +1,1201 @@
+<script>
+/* =========================================================
+ *  社内マイポータル — クライアント JS
+ * ========================================================= */
+
+const TOKEN_KEY = 'mypotal.token';
+
+/* ===== DEMO モード =====
+ * true の間はログインをスキップし、ダミーデータでポータル表示のみ行う。
+ * 本番運用前に false に戻すこと。
+ */
+const DEMO = false;
+
+const App = {
+  token: null,
+  profile: null,
+  currentView: 'top',
+  stores: []
+};
+
+const DEMO_PROFILE = {
+  employeeId: 'E001',
+  fullName: '山田 太郎',
+  birthDate: '1990-04-12',
+  storeId: 'S01',
+  storeName: '本店',
+  jobType: '店長',
+  email: 'taro.yamada@example.com',
+  hireDate: '2018-04-01',
+  flags: { masterEdit: false, helpPost: true, noticePost: true, requestView: false, commentPost: true }
+};
+
+const DEMO_HELP = [];
+
+const DEMO_NOTICES = [
+  { noticeId: 'N001', title: '【重要】GW期間中の営業について', bodyExcerpt: '5/3〜5/6 は特別営業時間となります。各店舗スケジュール表を確認のうえ、シフトにご注意ください。',
+    scope: 'all', scopeLabel: '全社', postedBy: 'E002', postedByName: '高橋 店長',
+    createdAt: '2026-04-19T10:00:00', read: false },
+  { noticeId: 'N002', title: '新メニュー研修のお知らせ', bodyExcerpt: '春の新メニュー研修を4/26(日)に本店2階で実施します。対象店舗の方は集合時間にご注意ください。',
+    scope: 'S01', scopeLabel: '本店', postedBy: 'E001', postedByName: '山田 太郎',
+    createdAt: '2026-04-17T15:20:00', read: true },
+  { noticeId: 'N003', title: '制服の新規発注について', bodyExcerpt: '夏用制服の発注を4/30までに各店舗で取りまとめてください。サイズ記入用紙は共有フォルダにあります。',
+    scope: 'all', scopeLabel: '全社', postedBy: 'E002', postedByName: '高橋 店長',
+    createdAt: '2026-04-15T11:00:00', read: true }
+];
+
+/* ---------- 汎用ヘルパ ---------- */
+function $(sel) { return document.querySelector(sel); }
+function $all(sel) { return Array.from(document.querySelectorAll(sel)); }
+
+function esc(s) {
+  if (s === null || s === undefined) return '';
+  return String(s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+function toast(msg, type) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.className = 'toast ' + (type || '');
+  setTimeout(() => { t.className = 'toast hidden'; }, 2600);
+}
+
+/** google.script.run を Promise 化 */
+function call(fnName, ...args) {
+  return new Promise((resolve, reject) => {
+    google.script.run
+      .withSuccessHandler(r => resolve(r))
+      .withFailureHandler(e => reject(e))
+      [fnName](...args);
+  });
+}
+
+/** token付きでサーバー関数を呼ぶ。UNAUTHORIZED ならログイン画面へ */
+async function api(fnName, ...args) {
+  if (DEMO) {
+    toast('【デモ】この操作は本番環境でのみ有効です', 'ok');
+    return { ok: false, error: { code: 'DEMO', message: 'demo mode' } };
+  }
+  const r = await call(fnName, App.token, ...args);
+  if (r && r.ok === false) {
+    if (r.error && r.error.code === 'UNAUTHORIZED') {
+      setToken(null);
+      showLogin();
+      toast(r.error.message || '再ログインが必要です', 'error');
+    } else if (r.error && r.error.message) {
+      toast(r.error.message, 'error');
+    }
+  }
+  return r;
+}
+
+function setToken(t) {
+  App.token = t;
+  if (t) sessionStorage.setItem(TOKEN_KEY, t);
+  else sessionStorage.removeItem(TOKEN_KEY);
+}
+
+/* ---------- 画面切替 ---------- */
+function showLogin() {
+  $('#loginSection').classList.remove('hidden');
+  $('#portalSection').classList.add('hidden');
+}
+function showPortal() {
+  $('#loginSection').classList.add('hidden');
+  $('#portalSection').classList.remove('hidden');
+  updateUserBadge();
+  applyRoleVisibility();
+  setView(App.currentView || 'top');
+}
+
+function updateUserBadge() {
+  if (!App.profile) return;
+  $('#userBadge').textContent = `${App.profile.fullName || App.profile.employeeId} さん`;
+}
+
+function applyRoleVisibility() {
+  const f = App.profile && App.profile.flags ? App.profile.flags : {};
+  // ヘルプ募集投稿は管理者のみ（helpPost=true は管理者だけが持つ）
+  $('#helpNewBtn').classList.toggle('hidden', !f.helpPost);
+  $('#noticeNewBtn').classList.toggle('hidden', !f.noticePost);
+}
+
+function setView(name) {
+  App.currentView = name;
+  $all('.view').forEach(v => v.classList.remove('active'));
+  const el = document.getElementById('view-' + name);
+  if (el) el.classList.add('active');
+  $all('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.view === name));
+  $('#sidebar').classList.remove('open');
+
+  if (name === 'top') loadTop();
+  else if (name === 'request') loadRequestForm();
+  else if (name === 'help') loadHelp();
+  else if (name === 'notice') loadNotices();
+  else if (name === 'docs') loadDocsView();
+}
+
+/* =========================================================
+ *  ログイン
+ * ========================================================= */
+async function onLoginSubmit(ev) {
+  ev.preventDefault();
+  const id = $('#loginId').value.trim();
+  const pw = $('#loginPw').value;
+  $('#loginError').textContent = '';
+  $('#loginSubmit').disabled = true;
+  try {
+    const r = await call('login', id, pw);
+    if (!r.ok) { $('#loginError').textContent = r.error.message; return; }
+    setToken(r.data.token);
+    App.profile = r.data.profile;
+    showPortal();
+    if (r.data.pwResetRequired) openPwModal(true);
+  } catch (e) {
+    $('#loginError').textContent = String(e && e.message || e);
+  } finally {
+    $('#loginSubmit').disabled = false;
+  }
+}
+
+async function onLogout() {
+  const t = App.token;
+  setToken(null);
+  App.profile = null;
+  try { await call('logout', t); } catch (_) {}
+  showLogin();
+  $('#loginPw').value = '';
+}
+
+/* =========================================================
+ *  パスワードリセット（忘れた方）
+ * ========================================================= */
+function openResetModal() {
+  $('#resetError').textContent = '';
+  $('#resetId').value = $('#loginId').value || '';
+  $('#resetModal').classList.remove('hidden');
+}
+function closeResetModal() { $('#resetModal').classList.add('hidden'); }
+
+async function onResetSubmit() {
+  const id = $('#resetId').value.trim();
+  $('#resetError').textContent = '';
+  if (!id) { $('#resetError').textContent = '社員IDを入力してください'; return; }
+  const btn = $('#resetSubmit');
+  btn.disabled = true;
+  try {
+    const r = await call('requestPasswordReset', id);
+    if (r.ok) {
+      toast('登録メールアドレスへ一時パスワードを送信しました', 'ok');
+      closeResetModal();
+    } else {
+      $('#resetError').textContent = (r.error && r.error.message) || '送信に失敗しました';
+    }
+  } catch (e) {
+    $('#resetError').textContent = String(e && e.message || e);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/* =========================================================
+ *  パスワード変更モーダル
+ * ========================================================= */
+function openPwModal(forced) {
+  $('#pwError').textContent = '';
+  $('#pwCurrent').value = '';
+  $('#pwNew').value = '';
+  $('#pwNew2').value = '';
+  $('#pwModalMsg').textContent = forced
+    ? '初回ログインのため、パスワードを変更してください。'
+    : '新しいパスワードを設定してください。';
+  $('#pwCancel').classList.toggle('hidden', !!forced);
+  $('#pwModal').classList.remove('hidden');
+}
+function closePwModal() { $('#pwModal').classList.add('hidden'); }
+
+async function onPwSubmit() {
+  $('#pwError').textContent = '';
+  const cur = $('#pwCurrent').value;
+  const nw = $('#pwNew').value;
+  const nw2 = $('#pwNew2').value;
+  if (nw.length < 8) { $('#pwError').textContent = '新しいパスワードは8文字以上'; return; }
+  if (nw !== nw2) { $('#pwError').textContent = '確認用と一致しません'; return; }
+  const r = await api('changePassword', cur, nw);
+  if (r.ok) { toast('パスワードを変更しました', 'ok'); closePwModal(); }
+  else { $('#pwError').textContent = (r.error && r.error.message) || '変更に失敗しました'; }
+}
+
+/* =========================================================
+ *  ① Top
+ * ========================================================= */
+function getGreeting_() {
+  const h = new Date().getHours();
+  if (h < 5)  return '🌙 こんばんは';
+  if (h < 11) return '☀️ おはようございます';
+  if (h < 17) return '🌤 こんにちは';
+  if (h < 22) return '🌆 お疲れさまです';
+  return '🌙 こんばんは';
+}
+
+function jobEmoji_(jobType) {
+  if (jobType === '管理者') return '🛡️';
+  if (jobType === '店長') return '👑';
+  if (jobType === '正社員') return '💼';
+  if (jobType === 'アルバイト') return '🎓';
+  return '👤';
+}
+
+async function loadTop() {
+  let p;
+  if (DEMO) {
+    p = DEMO_PROFILE;
+  } else {
+    const r = await api('getMyProfile');
+    if (!r.ok) return;
+    p = r.data;
+  }
+  App.profile = Object.assign({}, App.profile || {}, p);
+  applyRoleVisibility();
+  updateUserBadge();
+
+  // ヒーロー
+  $('#heroGreeting').textContent = `${getGreeting_()}、${p.fullName || p.employeeId} さん`;
+  $('#heroName').textContent = p.fullName || p.employeeId || '-';
+  $('#heroJobType').textContent = `${jobEmoji_(p.jobType)} ${p.jobType || '-'}`;
+  $('#heroStoreName').textContent = p.storeName ? `🏪 ${p.storeName}` : '🏪 所属なし';
+
+  // プロフィール
+  $('#profileAvatar').textContent = '👤';
+  $('#p-fullName').textContent = p.fullName || '-';
+  $('#p-birthDate').textContent = p.birthDate || '-';
+  $('#p-storeName').textContent = p.storeName || '-';
+  $('#p-jobType').textContent = p.jobType || '-';
+  $('#p-email').textContent = p.email || '-';
+  $('#p-hireDate').textContent = p.hireDate || '-';
+
+  const pendingCount = p.pendingDocumentsCount || 0;
+  if (pendingCount > 0) {
+    $('#pendingDocCount').textContent = pendingCount;
+    $('#pendingDocBadge').classList.remove('hidden');
+  } else {
+    $('#pendingDocBadge').classList.add('hidden');
+  }
+}
+
+/* =========================================================
+ *  ② 要望フォーム
+ * ========================================================= */
+async function loadRequestForm() {
+  const frame = $('#formFrame');
+  frame.innerHTML = '<div class="muted">読み込み中...</div>';
+  if (DEMO) {
+    frame.innerHTML = '<div style="padding:40px; text-align:center; color:var(--muted);">【デモ表示】<br>ここに Google フォームが埋め込み表示されます。<br>投稿内容は匿名で社長のみが閲覧します。</div>';
+    $('#formOpenLink').href = '#';
+    return;
+  }
+  const r = await api('getRequestFormUrl');
+  if (!r.ok) {
+    frame.innerHTML = '<div class="error-text">' + esc(r.error && r.error.message || '取得に失敗しました') + '</div>';
+    return;
+  }
+  $('#formOpenLink').href = r.data.url;
+  frame.innerHTML = '<iframe src="' + esc(r.data.embedUrl) + '" loading="lazy"></iframe>';
+}
+
+/* =========================================================
+ *  ③ ヘルプ募集
+ * ========================================================= */
+let helpCache = [];
+let helpCalCursor = null; // 表示中の月の1日 (Date)
+const storeColorMap = {};
+
+function ensureStoreColor_(storeId) {
+  if (storeColorMap[storeId]) return storeColorMap[storeId];
+  // storeId からハッシュベースで HSL カラー生成
+  let h = 0;
+  const s = String(storeId);
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  const hue = h % 360;
+  const color = `hsl(${hue}, 65%, 45%)`;
+  storeColorMap[storeId] = color;
+  return color;
+}
+
+async function loadHelp() {
+  if (DEMO) {
+    helpCache = DEMO_HELP.slice();
+  } else {
+    const r = await api('listHelpRequests');
+    if (!r.ok) return;
+    helpCache = r.data.list || [];
+  }
+  if (!helpCalCursor) {
+    const now = new Date();
+    helpCalCursor = new Date(now.getFullYear(), now.getMonth(), 1);
+  }
+  renderMyHelpStatus();
+  renderHelpCalendar();
+}
+
+function renderMyHelpStatus() {
+  // 管理者は希望出ししない想定なので非表示
+  if (isAdmin_()) {
+    $('#myHelpStatus').classList.add('hidden');
+    return;
+  }
+  // 自分が関わっている募集（希望中 or 採用）を抽出
+  const mine = helpCache.filter(r =>
+    r.myApplicationStatus === 'applied' || r.myApplicationStatus === 'accepted'
+  );
+  if (mine.length === 0) {
+    $('#myHelpStatus').classList.add('hidden');
+    return;
+  }
+
+  // 日付昇順
+  mine.sort((a, b) => (a.helpDate < b.helpDate ? -1 : a.helpDate > b.helpDate ? 1 : 0));
+
+  const itemsHtml = mine.map(r => {
+    const status = r.myApplicationStatus;
+    const statusLabel = status === 'accepted' ? '採用' : '希望中';
+    const statusClass = status === 'accepted' ? 'status-accepted' : 'status-applied';
+    const timeStr = (r.startTime && r.endTime) ? `${r.startTime} - ${r.endTime}` : (r.startTime || '時間未指定');
+    const cancelBtn = status === 'applied'
+      ? `<button class="small-btn" data-my-cancel="${esc(r.myApplicationId)}" data-my-date="${esc(r.helpDate)}">取消</button>`
+      : '';
+    const viewBtn = `<button class="small-btn" data-my-view="${esc(r.helpDate)}">詳細</button>`;
+    return `
+      <div class="my-help-item">
+        <span class="store-dot" style="background:${ensureStoreColor_(r.storeId)};"></span>
+        <span class="date">${esc(r.helpDate)}</span>
+        <span class="store">${esc(r.storeName)}</span>
+        <span class="time">${esc(timeStr)}</span>
+        <span class="spacer"></span>
+        <span class="${statusClass}">${statusLabel}</span>
+        ${viewBtn}
+        ${cancelBtn}
+      </div>`;
+  }).join('');
+
+  $('#myHelpStatus').innerHTML = `
+    <h3>あなたが希望中・採用済みのシフト（${mine.length}件）</h3>
+    <div class="my-help-list">${itemsHtml}</div>
+  `;
+  $('#myHelpStatus').classList.remove('hidden');
+
+  $all('#myHelpStatus [data-my-cancel]').forEach(b => b.addEventListener('click', () =>
+    cancelApp(b.dataset.myCancel, b.dataset.myDate)));
+  $all('#myHelpStatus [data-my-view]').forEach(b => b.addEventListener('click', () =>
+    openHelpDayModal(b.dataset.myView)));
+}
+
+function renderHelpCalendar() {
+  const year = helpCalCursor.getFullYear();
+  const month = helpCalCursor.getMonth(); // 0-11
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+
+  // 月の頭の曜日と日数
+  const firstDay = new Date(year, month, 1);
+  const lastDay = new Date(year, month + 1, 0);
+  const startDow = firstDay.getDay(); // 0=日
+  const daysInMonth = lastDay.getDate();
+  const totalCells = Math.ceil((startDow + daysInMonth) / 7) * 7;
+
+  // 募集を日付別にグループ化
+  const byDate = {};
+  helpCache.forEach(r => {
+    if (!r.helpDate) return;
+    if (!byDate[r.helpDate]) byDate[r.helpDate] = [];
+    byDate[r.helpDate].push(r);
+  });
+
+  const ym = `${year}年 ${month + 1}月`;
+  const dowLabels = ['日', '月', '火', '水', '木', '金', '土'];
+
+  const cells = [];
+  for (let i = 0; i < totalCells; i++) {
+    const cellDate = new Date(year, month, i - startDow + 1);
+    const isOtherMonth = cellDate.getMonth() !== month;
+    const isPast = cellDate < today;
+    const dow = cellDate.getDay();
+    const dateStr = formatDateIso_(cellDate);
+
+    if (isOtherMonth || isPast) {
+      cells.push(`<div class="cal-cell ${isOtherMonth ? 'other-month' : 'past'}">
+        <div class="cal-date">${cellDate.getDate()}</div>
+      </div>`);
+      continue;
+    }
+
+    const isToday = cellDate.getTime() === today.getTime();
+    const reqs = byDate[dateStr] || [];
+    const visible = reqs.slice(0, 3);
+    const overflow = reqs.length - visible.length;
+
+    const bars = visible.map(r => {
+      const filled = (r.acceptedCount || 0) >= r.requiredCount;
+      return `<div class="cal-bar ${filled ? 'filled' : ''}" style="background:${ensureStoreColor_(r.storeId)};" title="${esc(r.storeName)} ${esc(r.startTime || '')}-${esc(r.endTime || '')}">${esc(r.storeName)} ${r.acceptedCount}/${r.requiredCount}</div>`;
+    }).join('');
+
+    cells.push(`<div class="cal-cell ${isToday ? 'today' : ''}" data-date="${dateStr}">
+      <div class="cal-date ${dow === 0 ? 'sun' : dow === 6 ? 'sat' : ''}">${cellDate.getDate()}</div>
+      <div class="cal-bars">${bars}${overflow > 0 ? `<div class="cal-more">+${overflow} 件</div>` : ''}</div>
+    </div>`);
+  }
+
+  $('#helpCalendar').innerHTML = `
+    <div class="cal-header">
+      <button class="cal-nav-btn" id="calPrevBtn">← 前月</button>
+      <h3>${ym}</h3>
+      <button class="cal-nav-btn" id="calNextBtn">翌月 →</button>
+    </div>
+    <div class="cal-grid">
+      ${dowLabels.map((d, i) => `<div class="cal-dow ${i === 0 ? 'sun' : i === 6 ? 'sat' : ''}">${d}</div>`).join('')}
+      ${cells.join('')}
+    </div>
+  `;
+
+  $('#calPrevBtn').addEventListener('click', () => {
+    helpCalCursor = new Date(year, month - 1, 1);
+    renderHelpCalendar();
+  });
+  $('#calNextBtn').addEventListener('click', () => {
+    helpCalCursor = new Date(year, month + 1, 1);
+    renderHelpCalendar();
+  });
+  $all('.cal-cell[data-date]').forEach(c => c.addEventListener('click', () => openHelpDayModal(c.dataset.date)));
+}
+
+function formatDateIso_(d) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function openHelpDayModal(dateStr) {
+  const reqs = helpCache.filter(r => r.helpDate === dateStr);
+  if (reqs.length === 0) return;
+
+  const isAdmin = isAdmin_();
+  const html = reqs.map(r => {
+    const filled = r.acceptedCount >= r.requiredCount;
+    const timeStr = (r.startTime && r.endTime) ? `${r.startTime} - ${r.endTime}` : (r.startTime || '時間未指定');
+    const btns = [];
+    if (isAdmin) {
+      btns.push(`<button class="ghost" data-apps="${esc(r.requestId)}">希望者一覧 (${r.applicationCount})</button>`);
+      btns.push(`<button class="ghost" data-close="${esc(r.requestId)}">締切る</button>`);
+    } else if (r.appliedByMe) {
+      btns.push(`<button class="ghost" data-cancel-app="${esc(r.myApplicationId)}">希望を取消</button>`);
+    } else {
+      btns.push(`<button class="primary" data-apply="${esc(r.requestId)}">シフト希望を出す</button>`);
+    }
+    return `
+      <div class="help-day-item">
+        <div>
+          <span class="store-tag" style="background:${ensureStoreColor_(r.storeId)};">${esc(r.storeName)}</span>
+          <strong>${esc(timeStr)}</strong>
+          ${r.appliedByMe ? '<span class="badge applied">希望中</span>' : ''}
+          ${filled ? '<span class="badge read">定員到達</span>' : ''}
+        </div>
+        <div class="meta">投稿: ${esc(r.postedByName)}</div>
+        <div>${esc(r.description || '')}</div>
+        <div class="progress">採用 <strong>${r.acceptedCount}</strong> / 必要 <strong>${r.requiredCount}</strong> 名（希望中 ${r.appliedCount} 名）</div>
+        <div class="row-gap">${btns.join('')}</div>
+      </div>`;
+  }).join('');
+
+  $('#helpDayTitle').textContent = `${dateStr} の募集`;
+  $('#helpDayList').innerHTML = html;
+  $('#helpDayModal').classList.remove('hidden');
+
+  $all('#helpDayList [data-apply]').forEach(b => b.addEventListener('click', () => apply(b.dataset.apply, dateStr)));
+  $all('#helpDayList [data-cancel-app]').forEach(b => b.addEventListener('click', () => cancelApp(b.dataset.cancelApp, dateStr)));
+  $all('#helpDayList [data-close]').forEach(b => b.addEventListener('click', () => closeReq(b.dataset.close, dateStr)));
+  $all('#helpDayList [data-apps]').forEach(b => b.addEventListener('click', () => openApps(b.dataset.apps)));
+}
+
+function closeHelpDayModal() { $('#helpDayModal').classList.add('hidden'); }
+
+async function showHelpForm(show) {
+  $('#helpForm').classList.toggle('hidden', !show);
+  if (!show) return;
+  $('#helpError').textContent = '';
+  $('#helpDate').value = '';
+  $('#helpStartTime').value = '';
+  $('#helpEndTime').value = '';
+  $('#helpRequiredCount').value = '1';
+  $('#helpDescription').value = '';
+  // 店舗セレクトをロード
+  await loadHelpStoresSelect();
+}
+
+async function loadHelpStoresSelect() {
+  if (App.stores.length === 0) {
+    if (DEMO) {
+      App.stores = [
+        { storeId: 'S01', storeName: '本店' },
+        { storeId: 'S02', storeName: '渋谷店' },
+        { storeId: 'S03', storeName: '新宿店' }
+      ];
+    } else {
+      const r = await api('listStores');
+      if (r && r.ok) App.stores = r.data.list || [];
+    }
+  }
+  const sel = $('#helpStore');
+  // 管理者は全店舗、店長は自店舗のみ
+  let options = App.stores;
+  if (!isAdmin_() && App.profile && App.profile.storeId) {
+    options = App.stores.filter(s => String(s.storeId) === String(App.profile.storeId));
+  }
+  sel.innerHTML = options.map(s => `<option value="${esc(s.storeId)}">${esc(s.storeName)}</option>`).join('');
+}
+
+async function submitHelp() {
+  const payload = {
+    storeId: $('#helpStore').value,
+    helpDate: $('#helpDate').value,
+    startTime: $('#helpStartTime').value,
+    endTime: $('#helpEndTime').value,
+    requiredCount: parseInt($('#helpRequiredCount').value, 10) || 1,
+    description: $('#helpDescription').value
+  };
+  if (!payload.storeId) { $('#helpError').textContent = '店舗を選択してください'; return; }
+  if (!payload.helpDate) { $('#helpError').textContent = '日付を入力してください'; return; }
+  if (payload.requiredCount < 1) { $('#helpError').textContent = '必要人数は1以上で指定してください'; return; }
+  const r = await api('createHelpRequest', payload);
+  if (r.ok) { toast('募集を投稿しました', 'ok'); showHelpForm(false); loadHelp(); }
+  else { $('#helpError').textContent = (r.error && r.error.message) || '投稿に失敗'; }
+}
+
+async function apply(requestId, refreshDate) {
+  if (!confirm('この募集にシフト希望を出しますか？')) return;
+  const r = await api('applyHelpRequest', requestId);
+  if (r.ok) { toast('シフト希望を出しました', 'ok'); await loadHelp(); if (refreshDate) openHelpDayModal(refreshDate); }
+}
+async function cancelApp(applicationId, refreshDate) {
+  if (!confirm('シフト希望を取消しますか？')) return;
+  const r = await api('cancelHelpApplication', applicationId);
+  if (r.ok) { toast('希望を取消しました', 'ok'); await loadHelp(); if (refreshDate) openHelpDayModal(refreshDate); }
+}
+async function closeReq(requestId, refreshDate) {
+  if (!confirm('この募集を締切りますか？')) return;
+  const r = await api('closeHelpRequest', requestId);
+  if (r.ok) { toast('締切りました', 'ok'); await loadHelp(); if (refreshDate) closeHelpDayModal(); }
+}
+
+async function openApps(requestId) {
+  const r = await api('listApplications', requestId);
+  if (!r.ok) return;
+  const list = r.data.list || [];
+  const html = list.length === 0
+    ? '<div class="muted">まだ立候補はありません。</div>'
+    : list.map(a => `
+      <div class="app-row">
+        <div>
+          <div class="name">${esc(a.applicantName)}</div>
+          <div class="sub">${esc(a.applicantStore || '')} / 立候補: ${esc(a.appliedAt)}</div>
+        </div>
+        <div>${renderAppStatus(a.status)}</div>
+        <div>${a.status === 'applied' ? `
+          <button class="primary" data-decide-acc="${esc(a.applicationId)}">採用</button>
+          <button class="ghost" data-decide-rej="${esc(a.applicationId)}">不採用</button>` : ''}
+        </div>
+      </div>
+    `).join('');
+  $('#helpAppsList').innerHTML = html;
+  $('#helpAppsModal').classList.remove('hidden');
+  $all('[data-decide-acc]').forEach(b => b.addEventListener('click', () => decide(b.dataset.decideAcc, 'accepted', requestId)));
+  $all('[data-decide-rej]').forEach(b => b.addEventListener('click', () => decide(b.dataset.decideRej, 'rejected', requestId)));
+}
+
+function renderAppStatus(s) {
+  if (s === 'accepted') return '<span class="badge applied">採用</span>';
+  if (s === 'rejected') return '<span class="badge unread">不採用</span>';
+  if (s === 'canceled') return '<span class="badge read">取消</span>';
+  return '<span class="badge">立候補中</span>';
+}
+
+async function decide(applicationId, decision, requestId) {
+  if (!confirm(decision === 'accepted' ? '採用として通知しますか？' : '不採用として通知しますか？')) return;
+  const r = await api('decideApplication', applicationId, decision);
+  if (r.ok) { toast('採否を登録しました', 'ok'); openApps(requestId); loadHelp(); }
+}
+
+/* =========================================================
+ *  ④ お知らせ
+ * ========================================================= */
+async function loadNotices() {
+  let list;
+  if (DEMO) {
+    list = DEMO_NOTICES.slice();
+  } else {
+    const r = await api('listNotices');
+    if (!r.ok) return;
+    list = r.data.list || [];
+  }
+  const box = $('#noticeList');
+  if (list.length === 0) {
+    box.innerHTML = '<div class="muted">お知らせはまだありません。</div>';
+  } else {
+    box.innerHTML = list.map(n => `
+      <div class="notice-card ${n.pinned ? 'pinned' : ''}" data-open="${esc(n.noticeId)}">
+        <div class="title-row">
+          <h4>${n.pinned ? '<span class="badge pin">★ ピン留め</span> ' : ''}${esc(n.title)}</h4>
+          ${n.read ? '<span class="badge read">既読</span>' : '<span class="badge unread">未読</span>'}
+        </div>
+        <div class="meta">${esc(n.scopeLabel)} / ${esc(n.postedByName)} / ${esc(n.createdAt)}</div>
+        <div>${esc(n.bodyExcerpt)}${n.bodyExcerpt.length >= 80 ? '…' : ''}</div>
+      </div>
+    `).join('');
+    $all('[data-open]').forEach(c => c.addEventListener('click', () => openNotice(c.dataset.open)));
+  }
+  await loadStoresForScope();
+}
+
+async function loadStoresForScope() {
+  if (App.stores.length > 0) return renderScopeOptions();
+  if (DEMO) {
+    App.stores = [
+      { storeId: 'S01', storeName: '本店' },
+      { storeId: 'S02', storeName: '渋谷店' },
+      { storeId: 'S03', storeName: '新宿店' }
+    ];
+    renderScopeOptions();
+    return;
+  }
+  const r = await api('listStores');
+  if (r && r.ok) { App.stores = r.data.list || []; renderScopeOptions(); }
+}
+function renderScopeOptions() {
+  const sel = $('#noticeScope');
+  const myStoreId = App.profile && App.profile.storeId;
+  const myStore = myStoreId ? App.stores.find(s => String(s.storeId) === String(myStoreId)) : null;
+  const opts = ['<option value="all">全社</option>'];
+  if (myStore) {
+    opts.push(`<option value="${esc(myStore.storeId)}">自店舗のみ（${esc(myStore.storeName)}）</option>`);
+  }
+  sel.innerHTML = opts.join('');
+}
+
+let editingNoticeId = null;
+
+function showNoticeForm(show, options) {
+  $('#noticeForm').classList.toggle('hidden', !show);
+  if (!show) return;
+
+  options = options || {};
+  editingNoticeId = options.noticeId || null;
+
+  $('#noticeFormTitle').textContent = editingNoticeId ? 'お知らせを編集' : 'お知らせを投稿';
+  $('#noticeSubmit').textContent = editingNoticeId ? '変更を保存' : '投稿する';
+  $('#noticeError').textContent = '';
+  $('#noticeTitle').value = options.title || '';
+  $('#noticeBody').value = options.body || '';
+  $('#noticeScope').value = options.scope || 'all';
+  $('#noticePinned').checked = !!options.pinned;
+}
+
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => {
+      const s = r.result;
+      const idx = s.indexOf(',');
+      resolve({ name: file.name, mimeType: file.type, dataBase64: idx >= 0 ? s.slice(idx + 1) : s });
+    };
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(file);
+  });
+}
+
+async function submitNotice() {
+  const title = $('#noticeTitle').value.trim();
+  const body = $('#noticeBody').value.trim();
+  const scope = $('#noticeScope').value;
+  const pinned = $('#noticePinned').checked;
+  if (!title || !body) { $('#noticeError').textContent = 'タイトルと本文は必須'; return; }
+
+  let r;
+  if (editingNoticeId) {
+    r = await api('updateNotice', editingNoticeId, { title, body, scope, pinned });
+  } else {
+    r = await api('createNotice', { title, body, scope, pinned });
+  }
+
+  if (r.ok) {
+    toast(editingNoticeId ? '変更を保存しました' : '投稿しました', 'ok');
+    showNoticeForm(false);
+    loadNotices();
+  } else {
+    $('#noticeError').textContent = (r.error && r.error.message) || '保存に失敗';
+  }
+}
+
+async function openNotice(noticeId) {
+  const r = await api('getNotice', noticeId);
+  if (!r.ok) return;
+  const n = r.data;
+
+  const images = (n.attachments || []).filter(a => (a.mimeType || '').indexOf('image/') === 0);
+  const others = (n.attachments || []).filter(a => (a.mimeType || '').indexOf('image/') !== 0);
+
+  const imageHtml = images.length > 0 ? `
+    <div class="image-thumbs">
+      ${images.map(a => `
+        <img class="thumb"
+             data-img="${esc(driveImageUrl_(a.fileId, 1600))}"
+             src="${esc(driveImageUrl_(a.fileId, 400))}"
+             alt="${esc(a.name)}" title="${esc(a.name)}">
+      `).join('')}
+    </div>` : '';
+
+  const otherHtml = others.map(a =>
+    `<a href="${esc(a.url)}" target="_blank" rel="noopener">📎 ${esc(a.name)}</a>`
+  ).join('');
+
+  const cmts = (n.comments || []).map(c => `
+    <div class="comment">
+      <div class="comment-head">
+        <strong>${esc(c.authorName)}</strong> <span>${esc(c.createdAt)}</span>
+        ${c.mine ? `<button class="link-btn" data-del-comment="${esc(c.commentId)}">削除</button>` : ''}
+      </div>
+      <div class="comment-body">${esc(c.body)}</div>
+    </div>`).join('');
+
+  const updatedNote = (n.updatedAt && n.updatedAt !== n.createdAt) ? `（更新: ${esc(n.updatedAt)}）` : '';
+
+  $('#noticeDetail').innerHTML = `
+    <h3>${n.pinned ? '<span class="badge pin">★</span> ' : ''}${esc(n.title)}</h3>
+    <div class="meta">${esc(n.postedByName)} / ${esc(n.createdAt)} ${updatedNote}</div>
+    <div style="white-space:pre-wrap; margin: 12px 0;">${esc(n.body)}</div>
+    ${imageHtml}
+    ${otherHtml ? `<div class="attachments">${otherHtml}</div>` : ''}
+    <div class="row-gap">
+      ${n.canEdit ? `<button class="ghost" id="noticeEditBtn">編集</button>` : ''}
+      ${n.canEdit ? `<button class="ghost" id="noticePinBtn">${n.pinned ? '★ ピン留めを解除' : '★ ピン留めする'}</button>` : ''}
+      ${n.canDelete ? `<button class="ghost" id="noticeDelBtn">削除</button>` : ''}
+      ${n.canEdit ? `<button class="ghost" id="noticeReadsBtn">既読状況</button>` : ''}
+    </div>
+    <div class="comments">
+      <h4>コメント</h4>
+      ${cmts || '<div class="muted">まだコメントはありません。</div>'}
+      <label>
+        <textarea id="commentBody" rows="2" placeholder="コメントを書く..."></textarea>
+      </label>
+      <button class="primary" id="commentSubmit">コメントを投稿</button>
+    </div>
+    <div id="readsArea"></div>
+  `;
+
+  $('#noticeModal').classList.remove('hidden');
+
+  $all('.image-thumbs .thumb').forEach(t => t.addEventListener('click', () => openLightbox(t.dataset.img)));
+
+  $('#commentSubmit').addEventListener('click', async () => {
+    const body = $('#commentBody').value.trim();
+    if (!body) return;
+    const rc = await api('addComment', noticeId, body);
+    if (rc.ok) { toast('コメントしました', 'ok'); openNotice(noticeId); }
+  });
+  $all('[data-del-comment]').forEach(b => b.addEventListener('click', async () => {
+    if (!confirm('コメントを削除しますか？')) return;
+    const rd = await api('deleteComment', b.dataset.delComment);
+    if (rd.ok) { toast('削除しました', 'ok'); openNotice(noticeId); }
+  }));
+  const editBtn = document.getElementById('noticeEditBtn');
+  if (editBtn) editBtn.addEventListener('click', () => {
+    closeNoticeModal();
+    showNoticeForm(true, {
+      noticeId: noticeId,
+      title: n.title,
+      body: n.body,
+      scope: n.scope,
+      pinned: n.pinned,
+      attachments: n.attachments || []
+    });
+  });
+  const pinBtn = document.getElementById('noticePinBtn');
+  if (pinBtn) pinBtn.addEventListener('click', async () => {
+    const next = !n.pinned;
+    const rp = await api('setNoticePinned', noticeId, next);
+    if (rp.ok) { toast(next ? 'ピン留めしました' : 'ピン留めを解除しました', 'ok'); closeNoticeModal(); loadNotices(); }
+  });
+  const delBtn = document.getElementById('noticeDelBtn');
+  if (delBtn) delBtn.addEventListener('click', async () => {
+    if (!confirm('このお知らせを削除しますか？\n（コメント・既読・添付ファイルもすべて削除されます）')) return;
+    const rd = await api('deleteNotice', noticeId);
+    if (rd.ok) { toast('削除しました', 'ok'); closeNoticeModal(); loadNotices(); }
+  });
+  const readsBtn = document.getElementById('noticeReadsBtn');
+  if (readsBtn) readsBtn.addEventListener('click', async () => {
+    const rr = await api('getReadStatus', noticeId);
+    if (!rr.ok) return;
+    const s = rr.data;
+    $('#readsArea').innerHTML = `
+      <div class="card" style="margin-top:12px;">
+        <h4>既読状況</h4>
+        <div>既読 ${s.readCount} / 対象 ${s.total} 名</div>
+        <div style="margin-top:8px; max-height: 260px; overflow: auto;">
+          ${s.stats.map(x => `
+            <div class="app-row">
+              <div class="name">${esc(x.fullName)}</div>
+              <div>${x.read ? '<span class="badge read">既読</span>' : '<span class="badge unread">未読</span>'}</div>
+              <div class="sub">${esc(x.readAt || '')}</div>
+            </div>`).join('')}
+        </div>
+      </div>
+    `;
+  });
+}
+
+function closeNoticeModal() { $('#noticeModal').classList.add('hidden'); }
+
+/** Drive fileId からサムネイル/プレビュー画像URLを生成 */
+function driveImageUrl_(fileId, size) {
+  if (!fileId) return '';
+  return `https://drive.google.com/thumbnail?id=${encodeURIComponent(fileId)}&sz=w${size || 400}`;
+}
+
+function openLightbox(url) {
+  if (!url) return;
+  $('#lightboxImg').src = url;
+  $('#imageLightbox').classList.remove('hidden');
+}
+function closeLightbox() {
+  $('#imageLightbox').classList.add('hidden');
+  $('#lightboxImg').src = '';
+}
+
+/* =========================================================
+ *  ⑤ 提出書類
+ * ========================================================= */
+
+const JOB_TYPES = ['管理者', '店長', '正社員', 'アルバイト'];
+let editingDocumentId = null;
+let docMatrixCache = null;
+let docMatrixStoreFilter = '';
+
+async function loadDocsView() {
+  const isAdmin = App.profile && App.profile.flags && App.profile.flags.masterEdit;
+  $('#docNewBtn').classList.toggle('hidden', !isAdmin);
+  $('#docMatrixArea').innerHTML = '';
+  $('#myDocsArea').innerHTML = '';
+
+  if (isAdmin) {
+    await loadDocMatrix();
+  }
+  await loadMyDocs();
+}
+
+async function loadMyDocs() {
+  const r = await api('listMyDocuments');
+  if (!r.ok) return;
+  const list = r.data.list || [];
+  const box = $('#myDocsArea');
+  if (list.length === 0) {
+    box.innerHTML = '<div class="card"><div class="muted">あなたに割り当てられた書類はありません。</div></div>';
+    return;
+  }
+
+  box.innerHTML = `
+    <div class="card">
+      <h3>あなたの提出状況</h3>
+      ${list.map(d => `
+        <div class="doc-card ${d.submitted ? 'submitted' : (d.overdue ? 'overdue' : '')}">
+          <div class="doc-head">
+            <h4>${esc(d.name)}</h4>
+            <div class="due ${d.submitted ? 'submitted' : (d.overdue ? 'overdue' : '')}">
+              ${d.submitted ? `✓ 提出済み (${esc(d.submittedAt || '')})` : (d.dueDate ? `期限: ${esc(d.dueDate)}${d.overdue ? '（超過）' : ''}` : '期限なし')}
+            </div>
+          </div>
+          ${d.description ? `<div class="muted small" style="margin-top:6px;">${esc(d.description)}</div>` : ''}
+        </div>
+      `).join('')}
+    </div>
+  `;
+}
+
+async function loadDocMatrix() {
+  const r = await api('listSubmissionMatrix');
+  if (!r.ok) return;
+  docMatrixCache = r.data;
+  await loadStoresForScope(); // App.stores を確実にロード
+  renderDocMatrix();
+}
+
+function renderDocMatrix() {
+  if (!docMatrixCache) return;
+  const documents = docMatrixCache.documents || [];
+  let employees = docMatrixCache.employees || [];
+
+  if (documents.length === 0) {
+    $('#docMatrixArea').innerHTML = '<div class="card"><div class="muted">書類マスタが未登録です。右上の「＋ 書類を追加」から登録してください。</div></div>';
+    return;
+  }
+
+  // 店舗フィルタ適用
+  if (docMatrixStoreFilter === '__none__') {
+    employees = employees.filter(e => !e.storeId);
+  } else if (docMatrixStoreFilter) {
+    employees = employees.filter(e => String(e.storeId) === String(docMatrixStoreFilter));
+  }
+
+  // フィルタ用の店舗オプション（マトリクス内の社員から構築）
+  const storesInMatrix = {};
+  (docMatrixCache.employees || []).forEach(e => {
+    if (e.storeId) storesInMatrix[e.storeId] = e.storeName || e.storeId;
+  });
+  const storeOptions = Object.keys(storesInMatrix)
+    .sort()
+    .map(id => `<option value="${esc(id)}" ${String(docMatrixStoreFilter) === String(id) ? 'selected' : ''}>${esc(storesInMatrix[id])}</option>`)
+    .join('');
+
+  $('#docMatrixArea').innerHTML = `
+    <div class="card">
+      <div class="view-header">
+        <h3 style="margin:0;">提出状況マトリクス（管理者）</h3>
+        <label class="matrix-filter">店舗:
+          <select id="docMatrixStoreFilterSel">
+            <option value="" ${!docMatrixStoreFilter ? 'selected' : ''}>すべて</option>
+            <option value="__none__" ${docMatrixStoreFilter === '__none__' ? 'selected' : ''}>未配属</option>
+            ${storeOptions}
+          </select>
+        </label>
+      </div>
+      <p class="muted small">セルをクリックで提出済み/未提出を切替できます。グレー=対象外。</p>
+      ${employees.length === 0 ? '<div class="muted">該当する社員がいません。</div>' : `
+      <div class="matrix-wrap">
+        <table class="matrix">
+          <thead>
+            <tr>
+              <th class="emp-cell">社員</th>
+              ${documents.map(d => `
+                <th>
+                  <div>${esc(d.name)}</div>
+                  <div class="muted small">${esc(d.dueDate || '期限なし')}</div>
+                  <button class="link-btn" data-doc-edit="${esc(d.documentId)}">編集</button>
+                  <button class="link-btn" data-doc-del="${esc(d.documentId)}">削除</button>
+                </th>
+              `).join('')}
+            </tr>
+          </thead>
+          <tbody>
+            ${employees.map(emp => `
+              <tr>
+                <td class="emp-cell">
+                  <div><strong>${esc(emp.fullName)}</strong></div>
+                  <div class="sub">${esc(emp.jobType)} / ${esc(emp.storeName || '-')}</div>
+                </td>
+                ${emp.cells.map(c => {
+                  if (!c.applicable) return '<td class="matrix-cell na">-</td>';
+                  const cls = c.submitted ? 'submitted' : (c.overdue ? 'overdue' : '');
+                  const label = c.submitted ? '✓' : (c.overdue ? '✗超過' : '未');
+                  return `<td class="matrix-cell ${cls}" data-emp="${esc(emp.employeeId)}" data-doc="${esc(c.documentId)}" data-submitted="${c.submitted ? '1' : '0'}">${label}</td>`;
+                }).join('')}
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      </div>`}
+    </div>
+  `;
+
+  $('#docMatrixStoreFilterSel').addEventListener('change', (e) => {
+    docMatrixStoreFilter = e.target.value;
+    renderDocMatrix();
+  });
+  $all('.matrix-cell[data-emp]').forEach(td => td.addEventListener('click', () => {
+    onMatrixCellClick(td.dataset.emp, td.dataset.doc, td.dataset.submitted === '1');
+  }));
+  $all('[data-doc-edit]').forEach(b => b.addEventListener('click', () => openDocEditForm(b.dataset.docEdit)));
+  $all('[data-doc-del]').forEach(b => b.addEventListener('click', () => onDocDelete(b.dataset.docDel)));
+}
+
+async function onMatrixCellClick(employeeId, documentId, isSubmitted) {
+  if (!isAdmin_()) {
+    toast('この操作は管理者のみ可能です', 'error');
+    return;
+  }
+  if (!employeeId || !documentId) {
+    toast('セル情報が取得できませんでした', 'error');
+    console.error('matrix cell missing data:', { employeeId, documentId });
+    return;
+  }
+  const fnName = isSubmitted ? 'unmarkSubmitted' : 'markSubmitted';
+  const verb = isSubmitted ? '未提出に戻し' : '提出済みにし';
+  if (!confirm(`この社員のこの書類を${verb}ますか？`)) return;
+  const r = await api(fnName, employeeId, documentId);
+  if (r && r.ok) {
+    toast(`${verb}ました`, 'ok');
+    loadDocMatrix();
+  } else {
+    console.error('toggle failed:', r);
+    toast((r && r.error && r.error.message) || '操作に失敗しました', 'error');
+  }
+}
+
+function showDocForm(show) {
+  $('#docForm').classList.toggle('hidden', !show);
+  if (!show) return;
+  $('#docError').textContent = '';
+  renderJobTypeChecks([]);
+}
+
+function renderJobTypeChecks(checked) {
+  const set = new Set(checked || []);
+  $('#docTargetJobTypes').innerHTML = JOB_TYPES.map(jt => `
+    <label><input type="checkbox" data-jt="${esc(jt)}" ${set.has(jt) ? 'checked' : ''}> ${esc(jt)}</label>
+  `).join('');
+}
+
+function getCheckedJobTypes() {
+  return $all('#docTargetJobTypes input[data-jt]')
+    .filter(i => i.checked)
+    .map(i => i.dataset.jt);
+}
+
+function isAdmin_() {
+  return !!(App.profile && App.profile.flags && App.profile.flags.masterEdit);
+}
+
+function openDocCreateForm() {
+  if (!isAdmin_()) { toast('この操作は管理者のみ可能です', 'error'); return; }
+  editingDocumentId = null;
+  $('#docFormTitle').textContent = '書類を追加';
+  $('#docSubmit').textContent = '登録する';
+  $('#docName').value = '';
+  $('#docDescription').value = '';
+  $('#docDueDate').value = '';
+  $('#docActive').checked = true;
+  showDocForm(true);
+  renderJobTypeChecks([]);
+}
+
+async function openDocEditForm(documentId) {
+  if (!isAdmin_()) { toast('この操作は管理者のみ可能です', 'error'); return; }
+  const r = await api('listDocuments');
+  if (!r.ok) return;
+  const d = (r.data.list || []).find(x => x.documentId === documentId);
+  if (!d) { toast('書類が見つかりません', 'error'); return; }
+  editingDocumentId = documentId;
+  $('#docFormTitle').textContent = '書類を編集';
+  $('#docSubmit').textContent = '変更を保存';
+  $('#docName').value = d.name || '';
+  $('#docDescription').value = d.description || '';
+  $('#docDueDate').value = d.dueDate || '';
+  $('#docActive').checked = d.active !== false;
+  showDocForm(true);
+  renderJobTypeChecks(d.targetJobTypes || []);
+}
+
+async function submitDoc() {
+  const payload = {
+    name: $('#docName').value.trim(),
+    description: $('#docDescription').value.trim(),
+    dueDate: $('#docDueDate').value,
+    targetJobTypes: getCheckedJobTypes(),
+    active: $('#docActive').checked
+  };
+  if (!payload.name) { $('#docError').textContent = '書類名は必須です'; return; }
+  const r = editingDocumentId
+    ? await api('updateDocument', editingDocumentId, payload)
+    : await api('createDocument', payload);
+  if (r.ok) {
+    toast(editingDocumentId ? '更新しました' : '登録しました', 'ok');
+    showDocForm(false);
+    loadDocsView();
+  } else {
+    $('#docError').textContent = (r.error && r.error.message) || '登録に失敗';
+  }
+}
+
+async function onDocDelete(documentId) {
+  if (!isAdmin_()) { toast('この操作は管理者のみ可能です', 'error'); return; }
+  if (!confirm('この書類を削除しますか？\n（関連する提出記録もすべて削除されます）')) return;
+  const r = await api('deleteDocument', documentId);
+  if (r.ok) { toast('削除しました', 'ok'); loadDocsView(); }
+}
+
+/* =========================================================
+ *  起動
+ * ========================================================= */
+
+/** 要素が存在する場合のみリスナーを登録するセーフバインダー。
+ *  存在しなくても警告ログだけ出して処理を継続する（DOMContentLoadedを止めない）。 */
+function bind_(selector, event, handler) {
+  const el = $(selector);
+  if (!el) { console.warn('[bind] element not found:', selector); return; }
+  el.addEventListener(event, handler);
+}
+
+document.addEventListener('DOMContentLoaded', async () => {
+  // ログインフォーム
+  bind_('#loginForm', 'submit', onLoginSubmit);
+  bind_('#logoutBtn', 'click', onLogout);
+
+  // パスワードリセット
+  bind_('#openResetBtn', 'click', openResetModal);
+  bind_('#resetCancel', 'click', closeResetModal);
+  bind_('#resetSubmit', 'click', onResetSubmit);
+
+  // ナビ
+  $all('.nav-btn').forEach(b => b.addEventListener('click', () => setView(b.dataset.view)));
+  bind_('#menuBtn', 'click', () => $('#sidebar') && $('#sidebar').classList.toggle('open'));
+
+  // PW モーダル
+  bind_('#openPwChange', 'click', () => openPwModal(false));
+  bind_('#pwSubmit', 'click', onPwSubmit);
+  bind_('#pwCancel', 'click', closePwModal);
+
+  // ヘルプ
+  bind_('#helpNewBtn', 'click', () => showHelpForm(true));
+  bind_('#helpCancel', 'click', () => showHelpForm(false));
+  bind_('#helpSubmit', 'click', submitHelp);
+  bind_('#helpReloadBtn', 'click', loadHelp);
+  bind_('#helpDayClose', 'click', closeHelpDayModal);
+  bind_('#helpAppsClose', 'click', () => $('#helpAppsModal') && $('#helpAppsModal').classList.add('hidden'));
+
+  // お知らせ
+  bind_('#noticeNewBtn', 'click', () => { showNoticeForm(true); loadStoresForScope(); });
+  bind_('#noticeCancel', 'click', () => showNoticeForm(false));
+  bind_('#noticeSubmit', 'click', submitNotice);
+  bind_('#noticeClose', 'click', closeNoticeModal);
+
+  // 画像ライトボックス
+  bind_('#lightboxClose', 'click', closeLightbox);
+  bind_('#imageLightbox', 'click', (e) => {
+    if (e.target.id === 'imageLightbox') closeLightbox();
+  });
+
+  // 提出書類
+  bind_('#docNewBtn', 'click', openDocCreateForm);
+  bind_('#docCancel', 'click', () => showDocForm(false));
+  bind_('#docSubmit', 'click', submitDoc);
+  bind_('#pendingDocBadge', 'click', () => setView('docs'));
+
+  // DEMO モード: ログインをスキップしてポータルを表示
+  if (DEMO) {
+    App.profile = DEMO_PROFILE;
+    showPortal();
+    return;
+  }
+
+  // 既存トークンでの復帰
+  const t = sessionStorage.getItem(TOKEN_KEY);
+  if (t) {
+    App.token = t;
+    const r = await call('getMyProfile', t);
+    if (r && r.ok) {
+      App.profile = r.data;
+      showPortal();
+      return;
+    }
+    setToken(null);
+  }
+  showLogin();
+});
+</script>

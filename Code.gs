@@ -1,0 +1,1828 @@
+/**
+ * 社内マイポータル — サーバーサイド一式
+ *
+ * GAS エディタに「Code.gs」としてそのまま貼り付けてください。
+ * HTML は Index.html / Styles.html / Client.html の 3ファイルに分かれています。
+ *
+ * 初期セットアップ:
+ *   1) スプレッドシート/Driveフォルダ/Googleフォームを用意
+ *   2) スクリプトプロパティに SPREADSHEET_ID / GOOGLE_FORM_URL / DRIVE_FOLDER_ID を登録
+ *   3) エディタから setupSheets() を実行（8シート雛形を自動作成）
+ *   4) エディタから createInitialAdmin('E001','山田管理','admin@example.com','Passw0rd!') を実行
+ *   5) Stores シートに店舗を登録
+ *   6) 「デプロイ → ウェブアプリ」→ アクセス: 全員（匿名）、実行: 自分、でデプロイ
+ */
+
+/* ===========================================================================
+ *  1. 定数 / 共通ユーティリティ
+ * =========================================================================== */
+
+const SHEET = {
+  EMPLOYEES: '社員マスタ',
+  STORES: 'Stores',
+  HELP_REQUESTS: 'HelpRequests',
+  HELP_APPLICATIONS: 'HelpApplications',
+  NOTICES: 'Notices',
+  NOTICE_COMMENTS: 'NoticeComments',
+  NOTICE_READS: 'NoticeReads',
+  DOCUMENTS: '書類マスタ',
+  SUBMISSIONS: '提出記録',
+  AUDIT_LOG: 'AuditLog'
+};
+
+const HEADERS = {
+  '社員マスタ': [
+    'employeeId','passwordHash','salt','fullName','birthDate','storeId',
+    'jobType','roleFlagsJson','email','active','hireDate','leaveDate',
+    'pwResetRequired','tempPassword','updatedAt'
+  ],
+  Stores: ['storeId','storeName'],
+  HelpRequests: ['requestId','storeId','postedBy','helpDate','startTime','endTime','requiredCount','description','status','createdAt'],
+  HelpApplications: ['applicationId','requestId','applicantId','status','appliedAt','decidedAt'],
+  Notices: ['noticeId','title','body','scope','postedBy','attachmentUrls','pinned','createdAt','updatedAt'],
+  NoticeComments: ['commentId','noticeId','authorId','body','createdAt'],
+  NoticeReads: ['noticeId','employeeId','readAt'],
+  '書類マスタ': ['documentId','name','description','dueDate','targetJobTypes','active','createdAt','updatedAt'],
+  '提出記録': ['submissionId','documentId','employeeId','status','confirmedAt','confirmedBy','note'],
+  AuditLog: ['timestamp','actor','action','target','detail']
+};
+
+const PROP = {
+  SPREADSHEET_ID: 'SPREADSHEET_ID',
+  GOOGLE_FORM_URL: 'GOOGLE_FORM_URL',
+  DRIVE_FOLDER_ID: 'DRIVE_FOLDER_ID'
+};
+
+const JOB = {
+  ADMIN: '管理者',
+  MANAGER: '店長',
+  STAFF: '正社員',
+  PARTTIME: 'アルバイト'
+};
+
+const SESSION_TTL_SEC = 21600; // 6時間
+const SESSION_CACHE_PREFIX = 'sess:';
+const MIN_PW_LENGTH = 8;
+const PW_RESET_COOLDOWN_SEC = 60;
+const PW_RESET_CACHE_PREFIX = 'pwreset:';
+const NOTICE_MAX_ATTACHMENTS = 5;
+const NOTICE_MAX_ATTACHMENT_TOTAL_BYTES = 20 * 1024 * 1024;
+
+function getProp_(key) {
+  return PropertiesService.getScriptProperties().getProperty(key);
+}
+
+function getSpreadsheet_() {
+  const id = getProp_(PROP.SPREADSHEET_ID);
+  if (!id) throw new Error('SPREADSHEET_ID が未設定です。スクリプトプロパティを設定してください');
+  return SpreadsheetApp.openById(id);
+}
+
+function getSheet_(name) {
+  const ss = getSpreadsheet_();
+  let sh = ss.getSheetByName(name);
+  if (!sh) sh = ss.insertSheet(name);
+  const headers = HEADERS[name];
+  if (headers && sh.getLastRow() === 0) {
+    sh.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold');
+    sh.setFrozenRows(1);
+  }
+  return sh;
+}
+
+function readAll_(name) {
+  const sh = getSheet_(name);
+  const values = sh.getDataRange().getValues();
+  if (values.length < 2) return [];
+  const headers = values[0];
+  return values.slice(1).map(row => rowToObj_(headers, row));
+}
+
+function rowToObj_(headers, row) {
+  const o = {};
+  headers.forEach((h, i) => { o[h] = row[i]; });
+  return o;
+}
+
+function objToRow_(headers, obj) {
+  return headers.map(h => (obj[h] === undefined ? '' : obj[h]));
+}
+
+function findRow_(name, predicate) {
+  const sh = getSheet_(name);
+  const values = sh.getDataRange().getValues();
+  if (values.length < 2) return null;
+  const headers = values[0];
+  for (let i = 1; i < values.length; i++) {
+    const obj = rowToObj_(headers, values[i]);
+    if (predicate(obj)) {
+      return { sheet: sh, headers, rowIndex: i + 1, obj };
+    }
+  }
+  return null;
+}
+
+function appendObj_(name, obj) {
+  const sh = getSheet_(name);
+  const headers = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0];
+  sh.appendRow(objToRow_(headers, obj));
+}
+
+function updateRow_(name, rowIndex, obj) {
+  const sh = getSheet_(name);
+  const headers = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0];
+  sh.getRange(rowIndex, 1, 1, headers.length).setValues([objToRow_(headers, obj)]);
+}
+
+/** predicate にマッチする全行を削除（下から削除してインデックスずれを防ぐ） */
+function deleteRowsWhere_(name, predicate) {
+  const sh = getSheet_(name);
+  const values = sh.getDataRange().getValues();
+  if (values.length < 2) return 0;
+  const headers = values[0];
+  let count = 0;
+  for (let i = values.length - 1; i >= 1; i--) {
+    if (predicate(rowToObj_(headers, values[i]))) {
+      sh.deleteRow(i + 1);
+      count++;
+    }
+  }
+  return count;
+}
+
+function audit_(actor, action, target, detail) {
+  try {
+    appendObj_(SHEET.AUDIT_LOG, {
+      timestamp: new Date(),
+      actor: actor || '',
+      action: action || '',
+      target: target || '',
+      detail: typeof detail === 'string' ? detail : JSON.stringify(detail || {})
+    });
+  } catch (e) {
+    console.error('audit failed', e);
+  }
+}
+
+function ok_(data)  { return { ok: true,  data: data || null }; }
+function err_(code, message) { return { ok: false, error: { code, message } }; }
+
+function safeEquals_(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  if (a.length !== b.length) return false;
+  let r = 0;
+  for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return r === 0;
+}
+
+function uuid_() { return Utilities.getUuid(); }
+
+function toIsoDate_(d) {
+  if (!d) return '';
+  const dt = (d instanceof Date) ? d : new Date(d);
+  if (isNaN(dt.getTime())) return '';
+  return Utilities.formatDate(dt, 'Asia/Tokyo', 'yyyy-MM-dd');
+}
+
+function toIsoDateTime_(d) {
+  if (!d) return '';
+  const dt = (d instanceof Date) ? d : new Date(d);
+  if (isNaN(dt.getTime())) return '';
+  return Utilities.formatDate(dt, 'Asia/Tokyo', "yyyy-MM-dd'T'HH:mm:ss");
+}
+
+/** 初期セットアップ用: 8シートを雛形付きで作成 */
+function setupSheets() {
+  Object.values(SHEET).forEach(n => getSheet_(n));
+  return 'Sheets ready: ' + Object.values(SHEET).join(', ');
+}
+
+/**
+ * エディタから手動実行: Drive / Gmail / Spreadsheet の OAuth 権限を一括で承認する。
+ * 新しい外部APIを使うコードを追加したあとに「アクセスが拒否されました」エラーが
+ * 出た場合、この関数をエディタで一度実行して同意画面に承認すれば解消される。
+ */
+function authorizeAllScopes() {
+  const results = [];
+  // Spreadsheet
+  try {
+    const ss = getSpreadsheet_();
+    results.push(`✓ Spreadsheet: ${ss.getName()}`);
+  } catch (e) { results.push(`✗ Spreadsheet: ${e}`); }
+
+  // Drive
+  try {
+    const folderId = getProp_(PROP.DRIVE_FOLDER_ID);
+    if (!folderId) {
+      results.push('✗ Drive: DRIVE_FOLDER_ID が未設定');
+    } else {
+      const folder = DriveApp.getFolderById(folderId);
+      const testBlob = Utilities.newBlob('test', 'text/plain', '_auth_test.txt');
+      const file = folder.createFile(testBlob);
+      file.setSharing(DriveApp.Access.DOMAIN_WITH_LINK, DriveApp.Permission.VIEW);
+      file.setTrashed(true);
+      results.push(`✓ Drive: フォルダ "${folder.getName()}" に書き込み・共有設定OK`);
+    }
+  } catch (e) { results.push(`✗ Drive: ${e}`); }
+
+  // Gmail (送信権限の確認のみ。実際の送信はしない)
+  try {
+    const quota = MailApp.getRemainingDailyQuota();
+    results.push(`✓ Gmail: 本日の残り送信枠 ${quota} 通`);
+  } catch (e) { results.push(`✗ Gmail: ${e}`); }
+
+  const msg = results.join('\n');
+  console.log(msg);
+  return msg;
+}
+
+/* ===========================================================================
+ *  2. 権限（ロール / 権限フラグ）
+ * =========================================================================== */
+
+function defaultFlagsForJob_(jobType) {
+  if (jobType === JOB.ADMIN) {
+    return {
+      masterEdit: true,
+      helpPost: true,
+      noticePost: true,
+      requestView: true,
+      commentPost: true
+    };
+  }
+  if (jobType === JOB.MANAGER) {
+    return {
+      masterEdit: false,
+      helpPost: true,
+      noticePost: true,
+      requestView: false,
+      commentPost: true
+    };
+  }
+  // 正社員 / アルバイト / その他
+  return {
+    masterEdit: false,
+    helpPost: false,
+    noticePost: false,
+    requestView: false,
+    commentPost: true
+  };
+}
+
+function parseFlags_(roleFlagsJson) {
+  if (!roleFlagsJson) return {};
+  try { return JSON.parse(roleFlagsJson) || {}; }
+  catch (e) { return {}; }
+}
+
+function effectiveFlags_(employee) {
+  const defaults = defaultFlagsForJob_(employee.jobType);
+  const override = parseFlags_(employee.roleFlagsJson);
+  const merged = Object.assign({}, defaults, override);
+  // masterEdit は jobType='管理者' のみ。roleFlagsJson での上書きは無効化。
+  merged.masterEdit = (employee.jobType === JOB.ADMIN);
+  return merged;
+}
+
+function can_(employee, key) {
+  return !!effectiveFlags_(employee)[key];
+}
+
+/* ===========================================================================
+ *  3. 認証・セッション
+ * =========================================================================== */
+
+function hashPassword_(password, salt) {
+  const bytes = Utilities.computeDigest(
+    Utilities.DigestAlgorithm.SHA_256,
+    password + ':' + salt,
+    Utilities.Charset.UTF_8
+  );
+  return Utilities.base64Encode(bytes);
+}
+
+function generateSalt_() {
+  return Utilities.base64Encode(Utilities.getUuid() + ':' + new Date().getTime());
+}
+
+function generateToken_() {
+  return Utilities.base64EncodeWebSafe(Utilities.getUuid() + ':' + Utilities.getUuid())
+    .replace(/=+$/, '');
+}
+
+/** 公開: ログイン */
+function login(employeeId, password) {
+  try {
+    if (!employeeId || !password) return err_('INVALID', 'ID と パスワードを入力してください');
+    const found = findRow_(SHEET.EMPLOYEES, o => String(o.employeeId) === String(employeeId));
+    if (!found) {
+      audit_(employeeId, 'LOGIN_FAIL', '', 'not found');
+      return err_('UNAUTHORIZED', 'ID またはパスワードが違います');
+    }
+    const emp = found.obj;
+    if (!emp.active) {
+      audit_(employeeId, 'LOGIN_FAIL', '', 'inactive');
+      return err_('UNAUTHORIZED', '無効なアカウントです');
+    }
+    const hash = hashPassword_(password, emp.salt);
+    if (!safeEquals_(String(emp.passwordHash), hash)) {
+      audit_(employeeId, 'LOGIN_FAIL', '', 'bad password');
+      return err_('UNAUTHORIZED', 'ID またはパスワードが違います');
+    }
+
+    const token = generateToken_();
+    CacheService.getScriptCache().put(
+      SESSION_CACHE_PREFIX + token,
+      String(emp.employeeId),
+      SESSION_TTL_SEC
+    );
+
+    audit_(employeeId, 'LOGIN', '', '');
+    return ok_({
+      token: token,
+      pwResetRequired: !!emp.pwResetRequired,
+      profile: buildProfile_(emp)
+    });
+  } catch (e) {
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+/** 公開: ログアウト */
+function logout(token) {
+  if (token) CacheService.getScriptCache().remove(SESSION_CACHE_PREFIX + token);
+  return ok_();
+}
+
+/** 公開: セッション有効性チェック（サニタイズ済みプロフィールを返す） */
+function validateSession(token) {
+  try {
+    const info = lookupSession_(token);
+    return ok_({ profile: buildProfile_(info.employee) });
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+/** 内部: トークンから従業員行（フル）を取得。失敗時は throw */
+function lookupSession_(token) {
+  if (!token) throw { code: 'UNAUTHORIZED', message: '未ログインです' };
+  const employeeId = CacheService.getScriptCache().get(SESSION_CACHE_PREFIX + token);
+  if (!employeeId) throw { code: 'UNAUTHORIZED', message: 'セッションが切れました。再ログインしてください' };
+  const found = findRow_(SHEET.EMPLOYEES, o => String(o.employeeId) === String(employeeId));
+  if (!found || !found.obj.active) throw { code: 'UNAUTHORIZED', message: 'アカウントが無効です' };
+  CacheService.getScriptCache().put(
+    SESSION_CACHE_PREFIX + token, String(employeeId), SESSION_TTL_SEC);
+  return { employee: found.obj, row: found };
+}
+
+function requireAuth_(token) {
+  return lookupSession_(token);
+}
+
+function requirePerm_(token, key) {
+  const { employee } = requireAuth_(token);
+  if (!can_(employee, key)) {
+    throw { code: 'FORBIDDEN', message: '権限がありません' };
+  }
+  return employee;
+}
+
+/** 公開: 本人によるパスワード変更 */
+function changePassword(token, oldPassword, newPassword) {
+  try {
+    const { employee, row } = requireAuth_(token);
+    if (!newPassword || String(newPassword).length < MIN_PW_LENGTH) {
+      return err_('INVALID', `新しいパスワードは${MIN_PW_LENGTH}文字以上で設定してください`);
+    }
+    const oldHash = hashPassword_(oldPassword || '', employee.salt);
+    if (!safeEquals_(String(employee.passwordHash), oldHash)) {
+      return err_('INVALID', '現在のパスワードが違います');
+    }
+    const newSalt = generateSalt_();
+    const updated = Object.assign({}, employee, {
+      salt: newSalt,
+      passwordHash: hashPassword_(newPassword, newSalt),
+      pwResetRequired: false,
+      updatedAt: new Date()
+    });
+    updateRow_(SHEET.EMPLOYEES, row.rowIndex, updated);
+    audit_(employee.employeeId, 'PW_CHANGE', employee.employeeId, '');
+    return ok_();
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+/** 公開: 管理者によるパスワードリセット */
+function adminResetPassword(token, targetEmployeeId, newPassword) {
+  try {
+    const actor = requirePerm_(token, 'masterEdit');
+    if (!newPassword || String(newPassword).length < MIN_PW_LENGTH) {
+      return err_('INVALID', `新しいパスワードは${MIN_PW_LENGTH}文字以上で設定してください`);
+    }
+    const found = findRow_(SHEET.EMPLOYEES, o => String(o.employeeId) === String(targetEmployeeId));
+    if (!found) return err_('NOT_FOUND', '対象従業員が見つかりません');
+    const salt = generateSalt_();
+    const updated = Object.assign({}, found.obj, {
+      salt: salt,
+      passwordHash: hashPassword_(newPassword, salt),
+      pwResetRequired: true,
+      updatedAt: new Date()
+    });
+    updateRow_(SHEET.EMPLOYEES, found.rowIndex, updated);
+    audit_(actor.employeeId, 'PW_RESET', targetEmployeeId, '');
+    return ok_();
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+/**
+ * 公開: パスワードリセット要求（ログイン画面の「忘れた方」用）
+ * 社員IDから該当者を検索し、active であれば一時パスワードを生成して
+ * 登録メールアドレスへ送信。社員マスタの passwordHash/salt を更新し
+ * pwResetRequired=TRUE をセットして次回ログイン時に強制変更させる。
+ *
+ * セキュリティ:
+ *   - 同一社員IDからのリクエストは PW_RESET_COOLDOWN_SEC 秒間ブロック
+ *   - 失敗理由は AuditLog に記録
+ */
+function requestPasswordReset(employeeId) {
+  try {
+    if (!employeeId) return err_('INVALID', '社員IDを入力してください');
+    const idStr = String(employeeId).trim();
+
+    const cache = CacheService.getScriptCache();
+    const cooldownKey = PW_RESET_CACHE_PREFIX + idStr;
+    if (cache.get(cooldownKey)) {
+      return err_('BUSY', `前回のリクエストから${PW_RESET_COOLDOWN_SEC}秒経っていません。しばらくしてからお試しください`);
+    }
+
+    const found = findRow_(SHEET.EMPLOYEES, o => String(o.employeeId) === idStr);
+    if (!found) {
+      audit_(idStr, 'PW_RESET_REQ', '', 'not found');
+      return err_('NOT_FOUND', '社員IDが見つかりません');
+    }
+    if (!found.obj.active) {
+      audit_(idStr, 'PW_RESET_REQ', idStr, 'inactive');
+      return err_('FORBIDDEN', 'このアカウントは無効化されています。管理者にお問い合わせください');
+    }
+    if (!found.obj.email) {
+      audit_(idStr, 'PW_RESET_REQ', idStr, 'no email');
+      return err_('INVALID', 'メールアドレスが登録されていません。管理者にお問い合わせください');
+    }
+
+    const tempPw = generateTempPassword_();
+    const salt = generateSalt_();
+    updateRow_(SHEET.EMPLOYEES, found.rowIndex, Object.assign({}, found.obj, {
+      passwordHash: hashPassword_(tempPw, salt),
+      salt: salt,
+      pwResetRequired: true,
+      updatedAt: new Date()
+    }));
+
+    try {
+      const url = ScriptApp.getService().getUrl();
+      GmailApp.sendEmail(
+        found.obj.email,
+        '[マイポータル] パスワードリセットのお知らせ',
+        `${found.obj.fullName} 様\n\n` +
+        `マイポータルのパスワードリセット要求を受け付けました。\n` +
+        `下記の一時パスワードでログインし、新しいパスワードを設定してください。\n\n` +
+        `■社員ID: ${found.obj.employeeId}\n` +
+        `■一時パスワード: ${tempPw}\n\n` +
+        `※この一時パスワードはログイン直後の変更で無効になります。\n` +
+        `※心当たりがない場合は、第三者によるリクエストの可能性があるため、` +
+        `すぐに管理者へご連絡ください。\n\n` +
+        `▼ログインURL\n${url}\n`
+      );
+    } catch (mailErr) {
+      console.error('mail send failed', mailErr);
+      audit_(idStr, 'PW_RESET_REQ', idStr, 'mail failed: ' + mailErr);
+      return err_('INTERNAL', 'メール送信に失敗しました。管理者にお問い合わせください');
+    }
+
+    cache.put(cooldownKey, '1', PW_RESET_COOLDOWN_SEC);
+    audit_(idStr, 'PW_RESET_REQ', idStr, 'sent');
+    return ok_();
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+/** 紛らわしい文字を除いた英数字10文字の一時パスワード */
+function generateTempPassword_() {
+  const charset = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+  const uuid = Utilities.getUuid().replace(/-/g, '');
+  let pw = '';
+  for (let i = 0; i < 10; i++) {
+    const idx = parseInt(uuid.charAt(i * 2) + uuid.charAt(i * 2 + 1), 16) % charset.length;
+    pw += charset.charAt(idx);
+  }
+  return pw;
+}
+
+/** エディタから手動実行: 初期管理者を作成 */
+function createInitialAdmin(employeeId, fullName, email, initialPassword) {
+  const exists = findRow_(SHEET.EMPLOYEES, o => String(o.employeeId) === String(employeeId));
+  if (exists) throw new Error('既に同じ employeeId が存在します');
+  const salt = generateSalt_();
+  appendObj_(SHEET.EMPLOYEES, {
+    employeeId, passwordHash: hashPassword_(initialPassword, salt), salt,
+    fullName, birthDate: '', storeId: '',
+    jobType: JOB.ADMIN,
+    roleFlagsJson: JSON.stringify({ masterEdit: true, noticePost: true, commentPost: true }),
+    email, active: true, hireDate: new Date(), leaveDate: '',
+    pwResetRequired: true, updatedAt: new Date()
+  });
+  audit_('SYSTEM', 'CREATE_ADMIN', employeeId, '');
+  return '初期管理者を作成しました: ' + employeeId;
+}
+
+/**
+ * エディタから手動実行: Employees シートの tempPassword 列に値が入っている行を
+ * 検出し、SHA-256 + salt でハッシュ化して passwordHash / salt 列に書き込む。
+ * 処理済みの行は tempPassword を空にし、pwResetRequired=true をセットして
+ * 次回ログイン時の強制変更を有効にする。
+ *
+ * 運用フロー:
+ *   1. Employees シートに行を追加（または既存行のパスワードをリセット）
+ *   2. tempPassword 列に初期パスワードを平文で入力（8文字以上）
+ *   3. GAS エディタで本関数を実行
+ *   4. ログで処理件数を確認、シート上で tempPassword が空になっていることを確認
+ */
+function hashPendingPasswords() {
+  const sh = getSheet_(SHEET.EMPLOYEES);
+  const values = sh.getDataRange().getValues();
+  if (values.length < 2) return '対象なし（Employees シートが空です）';
+  const headers = values[0];
+  const tempIdx = headers.indexOf('tempPassword');
+  if (tempIdx < 0) {
+    throw new Error('tempPassword 列が見つかりません。Employees シートのヘッダに tempPassword を追加するか、setupSheets() で再生成してください');
+  }
+
+  let processed = 0;
+  const errors = [];
+  for (let i = 1; i < values.length; i++) {
+    const tempPw = values[i][tempIdx];
+    if (tempPw === '' || tempPw === null || tempPw === undefined) continue;
+
+    const obj = rowToObj_(headers, values[i]);
+    if (!obj.employeeId) {
+      errors.push(`row ${i + 1}: employeeId が空のためスキップ`);
+      continue;
+    }
+    const pwStr = String(tempPw);
+    if (pwStr.length < MIN_PW_LENGTH) {
+      errors.push(`${obj.employeeId}: パスワードは ${MIN_PW_LENGTH} 文字以上必要です`);
+      continue;
+    }
+
+    const salt = generateSalt_();
+    const updated = Object.assign({}, obj, {
+      passwordHash: hashPassword_(pwStr, salt),
+      salt: salt,
+      pwResetRequired: true,
+      tempPassword: '',
+      updatedAt: new Date()
+    });
+    updateRow_(SHEET.EMPLOYEES, i + 1, updated);
+    audit_('SYSTEM', 'PW_HASH', obj.employeeId, 'tempPassword をハッシュ化');
+    processed++;
+  }
+
+  const msg = `処理完了: ${processed} 件をハッシュ化しました`
+    + (errors.length ? `\n[警告] ${errors.length} 件:\n  - ` + errors.join('\n  - ') : '');
+  console.log(msg);
+  return msg;
+}
+
+/**
+ * エディタから手動実行: 動作確認用のサンプル管理者を1名だけ社員マスタに追加する。
+ *   employeeId: E001
+ *   氏名: 山田 管理
+ *   メール: admin@example.com
+ *   初期PW: ChangeMe2026!（pwResetRequired=TRUE のため初回ログインで変更必須）
+ * 既に E001 が存在する場合は何もしない（重複追加防止）。
+ */
+function seedSampleAdmin() {
+  const id = 'E001';
+  const pw = 'ChangeMe2026!';
+  const exists = findRow_(SHEET.EMPLOYEES, o => String(o.employeeId) === String(id));
+  if (exists) {
+    const msg = `既に ${id} が存在するためスキップしました`;
+    console.log(msg);
+    return msg;
+  }
+  createInitialAdmin(id, '山田 管理', 'admin@example.com', pw);
+  const msg = `サンプル管理者を追加しました: employeeId=${id} / 初期PW=${pw}`;
+  console.log(msg);
+  return msg;
+}
+
+/**
+ * エディタから手動実行: 動作確認用のサンプル店舗を3件、店舗マスタに追加する。
+ *   S01 / 本店
+ *   S02 / 渋谷店
+ *   S03 / 新宿店
+ * 既に同じ storeId がある行は重複追加せずスキップする。
+ */
+function seedSampleStores() {
+  const samples = [
+    { storeId: 'S01', storeName: '本店' },
+    { storeId: 'S02', storeName: '渋谷店' },
+    { storeId: 'S03', storeName: '新宿店' }
+  ];
+  const existing = readAll_(SHEET.STORES);
+  const existingIds = existing.map(s => String(s.storeId));
+
+  let added = 0;
+  const skipped = [];
+  samples.forEach(s => {
+    if (existingIds.indexOf(s.storeId) >= 0) {
+      skipped.push(s.storeId);
+      return;
+    }
+    appendObj_(SHEET.STORES, s);
+    added++;
+  });
+
+  audit_('SYSTEM', 'SEED_STORES', '', `added=${added} skipped=${skipped.length}`);
+  const msg = `店舗マスタに ${added} 件追加しました`
+    + (skipped.length ? `（既存スキップ: ${skipped.join(', ')}）` : '');
+  console.log(msg);
+  return msg;
+}
+
+function buildProfile_(emp) {
+  return {
+    employeeId: emp.employeeId,
+    fullName: emp.fullName,
+    birthDate: toIsoDate_(emp.birthDate),
+    storeId: emp.storeId,
+    jobType: emp.jobType,
+    email: emp.email,
+    pwResetRequired: !!emp.pwResetRequired,
+    flags: effectiveFlags_(emp)
+  };
+}
+
+/* ===========================================================================
+ *  4. エントリポイント（doGet / include）
+ * =========================================================================== */
+
+function doGet(e) {
+  return HtmlService.createTemplateFromFile('Index').evaluate()
+    .setTitle('社内マイポータル')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1.0')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+function include(name) {
+  return HtmlService.createHtmlOutputFromFile(name).getContent();
+}
+
+/* ===========================================================================
+ *  5. ① Top画面
+ * =========================================================================== */
+
+function getMyProfile(token) {
+  try {
+    const { employee } = requireAuth_(token);
+    const storeRow = employee.storeId
+      ? findRow_(SHEET.STORES, o => String(o.storeId) === String(employee.storeId))
+      : null;
+    return ok_({
+      employeeId: employee.employeeId,
+      fullName: employee.fullName,
+      birthDate: toIsoDate_(employee.birthDate),
+      storeId: employee.storeId,
+      storeName: storeRow ? storeRow.obj.storeName : '',
+      jobType: employee.jobType,
+      email: employee.email,
+      hireDate: toIsoDate_(employee.hireDate),
+      flags: effectiveFlags_(employee),
+      pendingDocumentsCount: countMyPending_(employee)
+    });
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+/* ===========================================================================
+ *  6. ② 要望フォーム（匿名 Googleフォーム URL）
+ * =========================================================================== */
+
+function getRequestFormUrl(token) {
+  try {
+    requireAuth_(token);
+    const url = getProp_(PROP.GOOGLE_FORM_URL);
+    if (!url) return err_('CONFIG', 'GOOGLE_FORM_URL が未設定です');
+    const embedUrl = url.indexOf('?') === -1 ? url + '?embedded=true' : url + '&embedded=true';
+    return ok_({ url: url, embedUrl: embedUrl });
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+/* ===========================================================================
+ *  7. ③ ヘルプ募集・立候補・採否
+ * =========================================================================== */
+
+function listHelpRequests(token) {
+  try {
+    const { employee } = requireAuth_(token);
+    const requests = readAll_(SHEET.HELP_REQUESTS);
+    const stores = readAll_(SHEET.STORES);
+    const employees = readAll_(SHEET.EMPLOYEES);
+    const storeMap = {}; stores.forEach(s => storeMap[s.storeId] = s.storeName);
+    const empMap = {}; employees.forEach(e => empMap[e.employeeId] = e.fullName);
+
+    const applications = readAll_(SHEET.HELP_APPLICATIONS);
+    // 自分の応募を全ステータス保持（applied/accepted/rejected/canceled）
+    const myAppByReq = {};
+    applications.forEach(a => {
+      if (String(a.applicantId) === String(employee.employeeId)) {
+        // canceled は無視、accepted/applied/rejected は保持（accepted優先）
+        const existing = myAppByReq[a.requestId];
+        if (a.status === 'canceled') return;
+        if (!existing || a.status === 'accepted') {
+          myAppByReq[a.requestId] = a;
+        }
+      }
+    });
+
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+
+    const list = requests
+      .filter(r => r.status === 'open')
+      .map(r => {
+        const appsForReq = applications.filter(a => String(a.requestId) === String(r.requestId));
+        const appliedCount = appsForReq.filter(a => a.status === 'applied').length;
+        const acceptedCount = appsForReq.filter(a => a.status === 'accepted').length;
+        return {
+          requestId: r.requestId,
+          storeId: r.storeId,
+          storeName: storeMap[r.storeId] || r.storeId,
+          postedBy: r.postedBy,
+          postedByName: empMap[r.postedBy] || r.postedBy,
+          helpDate: toIsoDate_(r.helpDate),
+          startTime: r.startTime || '',
+          endTime: r.endTime || '',
+          requiredCount: Number(r.requiredCount) || 1,
+          description: r.description,
+          createdAt: toIsoDateTime_(r.createdAt),
+          ownByMe: String(r.postedBy) === String(employee.employeeId),
+          sameStore: String(r.storeId) === String(employee.storeId),
+          appliedByMe: !!(myAppByReq[r.requestId] && (myAppByReq[r.requestId].status === 'applied' || myAppByReq[r.requestId].status === 'accepted')),
+          myApplicationId: myAppByReq[r.requestId] ? myAppByReq[r.requestId].applicationId : null,
+          myApplicationStatus: myAppByReq[r.requestId] ? myAppByReq[r.requestId].status : null,
+          appliedCount: appliedCount,
+          acceptedCount: acceptedCount,
+          applicationCount: appliedCount + acceptedCount
+        };
+      })
+      .filter(r => {
+        const hd = r.helpDate ? new Date(r.helpDate) : null;
+        return !hd || hd >= today;
+      })
+      .sort((a, b) => (a.helpDate < b.helpDate ? -1 : a.helpDate > b.helpDate ? 1 : 0));
+
+    return ok_({ list });
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+function createHelpRequest(token, payload) {
+  try {
+    const employee = requirePerm_(token, 'helpPost');
+    if (!payload || !payload.helpDate) return err_('INVALID', '日付を入力してください');
+    if (!payload.storeId) return err_('INVALID', '店舗を選択してください');
+
+    // 店舗存在チェック
+    const storeRow = findRow_(SHEET.STORES, o => String(o.storeId) === String(payload.storeId));
+    if (!storeRow) return err_('NOT_FOUND', '指定された店舗が見つかりません');
+
+    // 店長は自店舗のみ投稿可。管理者は全店舗OK。
+    if (!can_(employee, 'masterEdit')) {
+      if (String(payload.storeId) !== String(employee.storeId)) {
+        return err_('FORBIDDEN', '自店舗以外の募集は投稿できません');
+      }
+    }
+
+    const requiredCount = Number(payload.requiredCount) || 1;
+    if (requiredCount < 1) return err_('INVALID', '必要人数は1以上で指定してください');
+
+    const row = {
+      requestId: uuid_(),
+      storeId: payload.storeId,
+      postedBy: employee.employeeId,
+      helpDate: new Date(payload.helpDate),
+      startTime: payload.startTime || '',
+      endTime: payload.endTime || '',
+      requiredCount: requiredCount,
+      description: payload.description || '',
+      status: 'open',
+      createdAt: new Date()
+    };
+    appendObj_(SHEET.HELP_REQUESTS, row);
+    audit_(employee.employeeId, 'HELP_CREATE', row.requestId, `${payload.storeId} x${requiredCount}`);
+    return ok_({ requestId: row.requestId });
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+function closeHelpRequest(token, requestId) {
+  try {
+    const { employee } = requireAuth_(token);
+    const found = findRow_(SHEET.HELP_REQUESTS, o => String(o.requestId) === String(requestId));
+    if (!found) return err_('NOT_FOUND', '募集が見つかりません');
+    if (String(found.obj.postedBy) !== String(employee.employeeId) && !can_(employee, 'masterEdit')) {
+      return err_('FORBIDDEN', '自分の募集のみ締切できます');
+    }
+    updateRow_(SHEET.HELP_REQUESTS, found.rowIndex, Object.assign({}, found.obj, { status: 'closed' }));
+    audit_(employee.employeeId, 'HELP_CLOSE', requestId, '');
+    return ok_();
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+function applyHelpRequest(token, requestId) {
+  const lock = LockService.getScriptLock();
+  try {
+    if (!lock.tryLock(10000)) return err_('BUSY', '処理中です。しばらくお待ちください');
+    const { employee } = requireAuth_(token);
+    const reqRow = findRow_(SHEET.HELP_REQUESTS, o => String(o.requestId) === String(requestId));
+    if (!reqRow) return err_('NOT_FOUND', '募集が見つかりません');
+    if (reqRow.obj.status !== 'open') return err_('INVALID', 'この募集は既に締切られています');
+    if (can_(employee, 'masterEdit')) {
+      return err_('INVALID', '管理者は自分でシフト希望を出すことはできません');
+    }
+    const existing = readAll_(SHEET.HELP_APPLICATIONS).find(a =>
+      String(a.requestId) === String(requestId) &&
+      String(a.applicantId) === String(employee.employeeId) &&
+      (a.status === 'applied' || a.status === 'accepted')
+    );
+    if (existing) return err_('INVALID', '既に立候補済みです');
+
+    const app = {
+      applicationId: uuid_(),
+      requestId: requestId,
+      applicantId: employee.employeeId,
+      status: 'applied',
+      appliedAt: new Date(),
+      decidedAt: ''
+    };
+    appendObj_(SHEET.HELP_APPLICATIONS, app);
+    audit_(employee.employeeId, 'HELP_APPLY', requestId, '');
+
+    try {
+      const poster = findRow_(SHEET.EMPLOYEES, o => String(o.employeeId) === String(reqRow.obj.postedBy));
+      if (poster && poster.obj.email) {
+        const store = findRow_(SHEET.STORES, o => String(o.storeId) === String(employee.storeId));
+        const storeName = store ? store.obj.storeName : employee.storeId;
+        const url = ScriptApp.getService().getUrl();
+        const subject = '[マイポータル] シフト希望が届きました';
+        const timeRange = (reqRow.obj.startTime && reqRow.obj.endTime)
+          ? `${reqRow.obj.startTime} - ${reqRow.obj.endTime}`
+          : (reqRow.obj.startTime || '時間未指定');
+        const body =
+          `${poster.obj.fullName} 様\n\n` +
+          `${employee.fullName}（${storeName}）さんがシフト希望を出しました。\n\n` +
+          `■日付: ${toIsoDate_(reqRow.obj.helpDate)}\n` +
+          `■時間: ${timeRange}\n` +
+          `■内容: ${reqRow.obj.description}\n\n` +
+          `マイポータルから採否を決定してください。\n${url}\n`;
+        GmailApp.sendEmail(poster.obj.email, subject, body);
+      }
+    } catch (mailErr) { console.error('mail error', mailErr); }
+
+    return ok_({ applicationId: app.applicationId });
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  } finally {
+    try { lock.releaseLock(); } catch (_) {}
+  }
+}
+
+function cancelHelpApplication(token, applicationId) {
+  const lock = LockService.getScriptLock();
+  try {
+    if (!lock.tryLock(10000)) return err_('BUSY', '処理中です');
+    const { employee } = requireAuth_(token);
+    const found = findRow_(SHEET.HELP_APPLICATIONS, o => String(o.applicationId) === String(applicationId));
+    if (!found) return err_('NOT_FOUND', '立候補が見つかりません');
+    if (String(found.obj.applicantId) !== String(employee.employeeId)) {
+      return err_('FORBIDDEN', '自分の立候補のみ取消できます');
+    }
+    if (found.obj.status !== 'applied') {
+      return err_('INVALID', 'この立候補は取消できません');
+    }
+    updateRow_(SHEET.HELP_APPLICATIONS, found.rowIndex, Object.assign({}, found.obj, {
+      status: 'canceled', decidedAt: new Date()
+    }));
+    audit_(employee.employeeId, 'HELP_CANCEL', applicationId, '');
+    return ok_();
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  } finally {
+    try { lock.releaseLock(); } catch (_) {}
+  }
+}
+
+function listApplications(token, requestId) {
+  try {
+    const { employee } = requireAuth_(token);
+    const reqRow = findRow_(SHEET.HELP_REQUESTS, o => String(o.requestId) === String(requestId));
+    if (!reqRow) return err_('NOT_FOUND', '募集が見つかりません');
+    if (String(reqRow.obj.postedBy) !== String(employee.employeeId) && !can_(employee, 'masterEdit')) {
+      return err_('FORBIDDEN', '自分の募集の立候補のみ閲覧できます');
+    }
+    const apps = readAll_(SHEET.HELP_APPLICATIONS).filter(a => String(a.requestId) === String(requestId));
+    const employees = readAll_(SHEET.EMPLOYEES);
+    const stores = readAll_(SHEET.STORES);
+    const empMap = {}; employees.forEach(e => empMap[e.employeeId] = e);
+    const storeMap = {}; stores.forEach(s => storeMap[s.storeId] = s.storeName);
+    const list = apps.map(a => {
+      const emp = empMap[a.applicantId] || {};
+      return {
+        applicationId: a.applicationId,
+        applicantId: a.applicantId,
+        applicantName: emp.fullName || a.applicantId,
+        applicantStore: storeMap[emp.storeId] || '',
+        status: a.status,
+        appliedAt: toIsoDateTime_(a.appliedAt),
+        decidedAt: toIsoDateTime_(a.decidedAt)
+      };
+    }).sort((a, b) => (a.appliedAt < b.appliedAt ? -1 : 1));
+    return ok_({ list });
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+function decideApplication(token, applicationId, decision) {
+  const lock = LockService.getScriptLock();
+  try {
+    if (!lock.tryLock(10000)) return err_('BUSY', '処理中です');
+    if (decision !== 'accepted' && decision !== 'rejected') {
+      return err_('INVALID', '採否の値が不正です');
+    }
+    const { employee } = requireAuth_(token);
+    const appRow = findRow_(SHEET.HELP_APPLICATIONS, o => String(o.applicationId) === String(applicationId));
+    if (!appRow) return err_('NOT_FOUND', '立候補が見つかりません');
+    const reqRow = findRow_(SHEET.HELP_REQUESTS, o => String(o.requestId) === String(appRow.obj.requestId));
+    if (!reqRow) return err_('NOT_FOUND', '募集が見つかりません');
+    if (String(reqRow.obj.postedBy) !== String(employee.employeeId) && !can_(employee, 'masterEdit')) {
+      return err_('FORBIDDEN', '自分の募集の立候補のみ採否できます');
+    }
+    if (appRow.obj.status !== 'applied') {
+      return err_('INVALID', 'この立候補は既に処理済みです');
+    }
+    updateRow_(SHEET.HELP_APPLICATIONS, appRow.rowIndex, Object.assign({}, appRow.obj, {
+      status: decision, decidedAt: new Date()
+    }));
+    audit_(employee.employeeId, 'HELP_DECIDE', applicationId, decision);
+
+    try {
+      const applicant = findRow_(SHEET.EMPLOYEES, o => String(o.employeeId) === String(appRow.obj.applicantId));
+      if (applicant && applicant.obj.email) {
+        const store = findRow_(SHEET.STORES, o => String(o.storeId) === String(reqRow.obj.storeId));
+        const storeName = store ? store.obj.storeName : reqRow.obj.storeId;
+        const subject = decision === 'accepted'
+          ? '[マイポータル] シフト採用の連絡'
+          : '[マイポータル] シフト不採用の連絡';
+        const timeRange = (reqRow.obj.startTime && reqRow.obj.endTime)
+          ? `${reqRow.obj.startTime} - ${reqRow.obj.endTime}`
+          : (reqRow.obj.startTime || '');
+        const body =
+          `${applicant.obj.fullName} 様\n\n` +
+          `${storeName} のシフト募集（${toIsoDate_(reqRow.obj.helpDate)} ${timeRange}）について、` +
+          `${decision === 'accepted' ? '採用' : '不採用'}となりました。\n\n` +
+          `${decision === 'accepted' ? '当日よろしくお願いいたします。' : '今回は見送りとなりました。またのご協力をお願いいたします。'}\n`;
+        GmailApp.sendEmail(applicant.obj.email, subject, body);
+      }
+    } catch (mailErr) { console.error('mail error', mailErr); }
+
+    return ok_();
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  } finally {
+    try { lock.releaseLock(); } catch (_) {}
+  }
+}
+
+/* ===========================================================================
+ *  8. ④ お知らせ掲示板
+ * =========================================================================== */
+
+function listNotices(token) {
+  try {
+    const { employee } = requireAuth_(token);
+    const notices = readAll_(SHEET.NOTICES);
+    const employees = readAll_(SHEET.EMPLOYEES);
+    const empMap = {}; employees.forEach(e => empMap[e.employeeId] = e.fullName);
+    const stores = readAll_(SHEET.STORES);
+    const storeMap = {}; stores.forEach(s => storeMap[s.storeId] = s.storeName);
+    const reads = readAll_(SHEET.NOTICE_READS);
+    const myReadSet = {};
+    reads.forEach(r => { if (String(r.employeeId) === String(employee.employeeId)) myReadSet[r.noticeId] = true; });
+
+    const list = notices
+      .filter(n => {
+        if (n.scope === 'all') return true;
+        return String(n.scope) === String(employee.storeId);
+      })
+      .map(n => ({
+        noticeId: n.noticeId,
+        title: n.title,
+        bodyExcerpt: String(n.body || '').slice(0, 80),
+        scope: n.scope,
+        scopeLabel: n.scope === 'all' ? '全社' : (storeMap[n.scope] || n.scope),
+        postedBy: n.postedBy,
+        postedByName: empMap[n.postedBy] || n.postedBy,
+        createdAt: toIsoDateTime_(n.createdAt),
+        pinned: !!n.pinned,
+        read: !!myReadSet[n.noticeId]
+      }))
+      .sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        return a.createdAt < b.createdAt ? 1 : -1;
+      });
+    return ok_({ list });
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+function getNotice(token, noticeId) {
+  try {
+    const { employee } = requireAuth_(token);
+    const found = findRow_(SHEET.NOTICES, o => String(o.noticeId) === String(noticeId));
+    if (!found) return err_('NOT_FOUND', 'お知らせが見つかりません');
+    const n = found.obj;
+    if (n.scope !== 'all' && String(n.scope) !== String(employee.storeId)) {
+      return err_('FORBIDDEN', '閲覧権限がありません');
+    }
+    const employees = readAll_(SHEET.EMPLOYEES);
+    const empMap = {}; employees.forEach(e => empMap[e.employeeId] = e.fullName);
+    const comments = readAll_(SHEET.NOTICE_COMMENTS)
+      .filter(c => String(c.noticeId) === String(noticeId))
+      .map(c => ({
+        commentId: c.commentId,
+        authorId: c.authorId,
+        authorName: empMap[c.authorId] || c.authorId,
+        body: c.body,
+        createdAt: toIsoDateTime_(c.createdAt),
+        mine: String(c.authorId) === String(employee.employeeId)
+      }))
+      .sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1));
+
+    const already = readAll_(SHEET.NOTICE_READS).some(r =>
+      String(r.noticeId) === String(noticeId) &&
+      String(r.employeeId) === String(employee.employeeId));
+    if (!already) {
+      appendObj_(SHEET.NOTICE_READS, {
+        noticeId: noticeId, employeeId: employee.employeeId, readAt: new Date()
+      });
+    }
+
+    let attachments = [];
+    try { attachments = JSON.parse(n.attachmentUrls || '[]') || []; }
+    catch (_) { attachments = []; }
+
+    const canManage = String(n.postedBy) === String(employee.employeeId) || can_(employee, 'masterEdit');
+    return ok_({
+      noticeId: n.noticeId,
+      title: n.title,
+      body: n.body,
+      scope: n.scope,
+      postedBy: n.postedBy,
+      postedByName: empMap[n.postedBy] || n.postedBy,
+      createdAt: toIsoDateTime_(n.createdAt),
+      updatedAt: toIsoDateTime_(n.updatedAt),
+      pinned: !!n.pinned,
+      attachments: attachments,
+      comments: comments,
+      canEdit: canManage,
+      canDelete: canManage
+    });
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+function createNotice(token, payload) {
+  try {
+    const employee = requirePerm_(token, 'noticePost');
+    if (!payload || !payload.title || !payload.body) return err_('INVALID', 'タイトルと本文は必須です');
+    const scope = payload.scope || 'all';
+    const scopeErr = validateNoticeScope_(employee, scope);
+    if (scopeErr) return err_('FORBIDDEN', scopeErr);
+    const pinned = !!payload.pinned;
+
+    const newAtts = Array.isArray(payload.attachments) ? payload.attachments : [];
+    const limitErr = validateAttachments_(newAtts, 0);
+    if (limitErr) return err_('INVALID', limitErr);
+
+    const urls = uploadAttachments_(newAtts);
+    if (urls === null) return err_('CONFIG', 'DRIVE_FOLDER_ID が未設定です');
+
+    const row = {
+      noticeId: uuid_(),
+      title: payload.title,
+      body: payload.body,
+      scope: scope,
+      postedBy: employee.employeeId,
+      attachmentUrls: JSON.stringify(urls),
+      pinned: pinned,
+      createdAt: new Date(),
+      updatedAt: new Date()
+    };
+    appendObj_(SHEET.NOTICES, row);
+    audit_(employee.employeeId, 'NOTICE_CREATE', row.noticeId, scope + (pinned ? ' (pinned)' : ''));
+    return ok_({ noticeId: row.noticeId });
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+/**
+ * お知らせの scope が「全社」または「投稿者自身の所属店舗」のみ許可されることを検証。
+ * masterEdit 権限者は任意の店舗を scope に指定可能（運用上の管理目的）。
+ * 問題なければ null、エラーなら文字列を返す。
+ */
+function validateNoticeScope_(employee, scope) {
+  if (scope === 'all') return null;
+  if (can_(employee, 'masterEdit')) return null;
+  if (!String(employee.storeId)) {
+    return '所属店舗が設定されていないため「自店舗のみ」公開はできません';
+  }
+  if (String(scope) !== String(employee.storeId)) {
+    return '他店舗を公開範囲に指定することはできません';
+  }
+  return null;
+}
+
+/** 添付配列の件数・合計サイズを検証。問題なければ null、エラーなら文字列を返す */
+function validateAttachments_(newAtts, existingCount) {
+  if (newAtts.length + (existingCount || 0) > NOTICE_MAX_ATTACHMENTS) {
+    return `添付ファイルは ${NOTICE_MAX_ATTACHMENTS} 件までです`;
+  }
+  let totalBytes = 0;
+  for (let i = 0; i < newAtts.length; i++) {
+    const a = newAtts[i];
+    if (a && a.dataBase64) {
+      totalBytes += Math.floor(a.dataBase64.length * 3 / 4);
+    }
+  }
+  if (totalBytes > NOTICE_MAX_ATTACHMENT_TOTAL_BYTES) {
+    const mb = Math.floor(NOTICE_MAX_ATTACHMENT_TOTAL_BYTES / 1024 / 1024);
+    return `新規添付ファイルの合計サイズは ${mb}MB までです`;
+  }
+  return null;
+}
+
+/** 添付配列を Drive へアップロードして URL 配列を返す。DRIVE_FOLDER_ID 未設定なら null */
+function uploadAttachments_(atts) {
+  if (!atts || atts.length === 0) return [];
+  const folderId = getProp_(PROP.DRIVE_FOLDER_ID);
+  if (!folderId) return null;
+  const folder = DriveApp.getFolderById(folderId);
+  const urls = [];
+  atts.forEach(a => {
+    if (!a || !a.dataBase64) return;
+    const bytes = Utilities.base64Decode(a.dataBase64);
+    const blob = Utilities.newBlob(bytes, a.mimeType || 'application/octet-stream', a.name || 'upload');
+    const file = folder.createFile(blob);
+    file.setSharing(DriveApp.Access.DOMAIN_WITH_LINK, DriveApp.Permission.VIEW);
+    urls.push({
+      fileId: file.getId(),
+      name: a.name || file.getName(),
+      url: file.getUrl(),
+      mimeType: a.mimeType || ''
+    });
+  });
+  return urls;
+}
+
+function updateNotice(token, noticeId, payload) {
+  try {
+    const { employee } = requireAuth_(token);
+    const found = findRow_(SHEET.NOTICES, o => String(o.noticeId) === String(noticeId));
+    if (!found) return err_('NOT_FOUND', 'お知らせが見つかりません');
+    if (String(found.obj.postedBy) !== String(employee.employeeId) && !can_(employee, 'masterEdit')) {
+      return err_('FORBIDDEN', '編集権限がありません');
+    }
+    if (!payload || !payload.title || !payload.body) return err_('INVALID', 'タイトルと本文は必須です');
+    if (payload.scope) {
+      const scopeErr = validateNoticeScope_(employee, payload.scope);
+      if (scopeErr) return err_('FORBIDDEN', scopeErr);
+    }
+
+    let existingAtts = [];
+    try { existingAtts = JSON.parse(found.obj.attachmentUrls || '[]') || []; } catch (_) {}
+
+    // 残す既存添付ファイルを keepFileIds で受け取る。指定が無ければ全て残す。
+    const keepIds = Array.isArray(payload.keepFileIds)
+      ? payload.keepFileIds.map(String)
+      : existingAtts.map(a => String(a.fileId || '')).filter(Boolean);
+    const keptAtts = existingAtts.filter(a => a.fileId && keepIds.indexOf(String(a.fileId)) >= 0);
+    const removeAtts = existingAtts.filter(a => a.fileId && keepIds.indexOf(String(a.fileId)) < 0);
+
+    // 削除対象ファイルをゴミ箱送り
+    removeAtts.forEach(a => {
+      try { DriveApp.getFileById(a.fileId).setTrashed(true); }
+      catch (e) { console.error('trash file failed', a.fileId, e); }
+    });
+
+    const newAtts = Array.isArray(payload.attachments) ? payload.attachments : [];
+    const limitErr = validateAttachments_(newAtts, keptAtts.length);
+    if (limitErr) return err_('INVALID', limitErr);
+
+    const newUrls = uploadAttachments_(newAtts);
+    if (newUrls === null) return err_('CONFIG', 'DRIVE_FOLDER_ID が未設定です');
+
+    const allUrls = keptAtts.concat(newUrls);
+    const updated = Object.assign({}, found.obj, {
+      title: payload.title,
+      body: payload.body,
+      scope: payload.scope || found.obj.scope,
+      pinned: payload.pinned !== undefined ? !!payload.pinned : !!found.obj.pinned,
+      attachmentUrls: JSON.stringify(allUrls),
+      updatedAt: new Date()
+    });
+    updateRow_(SHEET.NOTICES, found.rowIndex, updated);
+    audit_(employee.employeeId, 'NOTICE_UPDATE', noticeId,
+      `removed=${removeAtts.length} added=${newUrls.length}`);
+    return ok_({ noticeId });
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+function setNoticePinned(token, noticeId, pinned) {
+  try {
+    const { employee } = requireAuth_(token);
+    const found = findRow_(SHEET.NOTICES, o => String(o.noticeId) === String(noticeId));
+    if (!found) return err_('NOT_FOUND', 'お知らせが見つかりません');
+    if (String(found.obj.postedBy) !== String(employee.employeeId) && !can_(employee, 'masterEdit')) {
+      return err_('FORBIDDEN', '操作権限がありません');
+    }
+    updateRow_(SHEET.NOTICES, found.rowIndex, Object.assign({}, found.obj, {
+      pinned: !!pinned,
+      updatedAt: new Date()
+    }));
+    audit_(employee.employeeId, 'NOTICE_PIN', noticeId, pinned ? 'on' : 'off');
+    return ok_();
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+function deleteNotice(token, noticeId) {
+  try {
+    const { employee } = requireAuth_(token);
+    const found = findRow_(SHEET.NOTICES, o => String(o.noticeId) === String(noticeId));
+    if (!found) return err_('NOT_FOUND', 'お知らせが見つかりません');
+    if (String(found.obj.postedBy) !== String(employee.employeeId) && !can_(employee, 'masterEdit')) {
+      return err_('FORBIDDEN', '削除権限がありません');
+    }
+
+    // 添付ファイルを Drive ゴミ箱送り
+    try {
+      const atts = JSON.parse(found.obj.attachmentUrls || '[]') || [];
+      atts.forEach(a => {
+        if (a && a.fileId) {
+          try { DriveApp.getFileById(a.fileId).setTrashed(true); }
+          catch (e) { console.error('trash file failed', a.fileId, e); }
+        }
+      });
+    } catch (_) {}
+
+    // 関連コメント・既読をカスケード削除
+    deleteRowsWhere_(SHEET.NOTICE_COMMENTS, o => String(o.noticeId) === String(noticeId));
+    deleteRowsWhere_(SHEET.NOTICE_READS, o => String(o.noticeId) === String(noticeId));
+
+    // 本体削除
+    const sh = getSheet_(SHEET.NOTICES);
+    sh.deleteRow(found.rowIndex);
+
+    audit_(employee.employeeId, 'NOTICE_DELETE', noticeId, '');
+    return ok_();
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+function addComment(token, noticeId, body) {
+  try {
+    const employee = requirePerm_(token, 'commentPost');
+    if (!body || !String(body).trim()) return err_('INVALID', 'コメント本文は必須です');
+    const noticeRow = findRow_(SHEET.NOTICES, o => String(o.noticeId) === String(noticeId));
+    if (!noticeRow) return err_('NOT_FOUND', 'お知らせが見つかりません');
+    if (noticeRow.obj.scope !== 'all' && String(noticeRow.obj.scope) !== String(employee.storeId)) {
+      return err_('FORBIDDEN', '閲覧権限がありません');
+    }
+    const row = {
+      commentId: uuid_(),
+      noticeId: noticeId,
+      authorId: employee.employeeId,
+      body: body,
+      createdAt: new Date()
+    };
+    appendObj_(SHEET.NOTICE_COMMENTS, row);
+    audit_(employee.employeeId, 'COMMENT_CREATE', noticeId, '');
+    return ok_({ commentId: row.commentId });
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+function deleteComment(token, commentId) {
+  try {
+    const { employee } = requireAuth_(token);
+    const found = findRow_(SHEET.NOTICE_COMMENTS, o => String(o.commentId) === String(commentId));
+    if (!found) return err_('NOT_FOUND', 'コメントが見つかりません');
+    if (String(found.obj.authorId) !== String(employee.employeeId) && !can_(employee, 'masterEdit')) {
+      return err_('FORBIDDEN', '削除権限がありません');
+    }
+    const sh = getSheet_(SHEET.NOTICE_COMMENTS);
+    sh.deleteRow(found.rowIndex);
+    audit_(employee.employeeId, 'COMMENT_DELETE', commentId, '');
+    return ok_();
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+function getReadStatus(token, noticeId) {
+  try {
+    const { employee } = requireAuth_(token);
+    const found = findRow_(SHEET.NOTICES, o => String(o.noticeId) === String(noticeId));
+    if (!found) return err_('NOT_FOUND', 'お知らせが見つかりません');
+    if (String(found.obj.postedBy) !== String(employee.employeeId) && !can_(employee, 'masterEdit')) {
+      return err_('FORBIDDEN', '投稿者のみ既読状況を確認できます');
+    }
+    const scope = found.obj.scope;
+    const employees = readAll_(SHEET.EMPLOYEES).filter(e =>
+      e.active && (scope === 'all' || String(e.storeId) === String(scope)));
+    const reads = readAll_(SHEET.NOTICE_READS).filter(r => String(r.noticeId) === String(noticeId));
+    const readSet = {}; reads.forEach(r => readSet[r.employeeId] = r.readAt);
+    const stats = employees.map(e => ({
+      employeeId: e.employeeId,
+      fullName: e.fullName,
+      read: !!readSet[e.employeeId],
+      readAt: readSet[e.employeeId] ? toIsoDateTime_(readSet[e.employeeId]) : ''
+    }));
+    return ok_({
+      total: stats.length,
+      readCount: stats.filter(s => s.read).length,
+      stats
+    });
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+/* ===========================================================================
+ *  9. マスタ（管理者向け）
+ * =========================================================================== */
+
+function listEmployees(token) {
+  try {
+    requirePerm_(token, 'masterEdit');
+    const employees = readAll_(SHEET.EMPLOYEES).map(e => ({
+      employeeId: e.employeeId,
+      fullName: e.fullName,
+      birthDate: toIsoDate_(e.birthDate),
+      storeId: e.storeId,
+      jobType: e.jobType,
+      email: e.email,
+      active: !!e.active,
+      hireDate: toIsoDate_(e.hireDate),
+      leaveDate: toIsoDate_(e.leaveDate),
+      pwResetRequired: !!e.pwResetRequired,
+      roleFlagsJson: e.roleFlagsJson
+    }));
+    return ok_({ list: employees });
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+function listStores(token) {
+  try {
+    requireAuth_(token);
+    const stores = readAll_(SHEET.STORES);
+    return ok_({ list: stores });
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+function upsertEmployee(token, emp) {
+  try {
+    const actor = requirePerm_(token, 'masterEdit');
+    if (!emp || !emp.employeeId) return err_('INVALID', 'employeeId は必須です');
+    const existing = findRow_(SHEET.EMPLOYEES, o => String(o.employeeId) === String(emp.employeeId));
+    if (existing) {
+      const merged = Object.assign({}, existing.obj, emp, { updatedAt: new Date() });
+      merged.passwordHash = existing.obj.passwordHash;
+      merged.salt = existing.obj.salt;
+      updateRow_(SHEET.EMPLOYEES, existing.rowIndex, merged);
+      audit_(actor.employeeId, 'EMP_UPDATE', emp.employeeId, '');
+      return ok_({ mode: 'update' });
+    }
+    if (!emp.initialPassword) return err_('INVALID', '新規追加には initialPassword が必要です');
+    const salt = generateSalt_();
+    const row = {
+      employeeId: emp.employeeId,
+      passwordHash: hashPassword_(emp.initialPassword, salt),
+      salt,
+      fullName: emp.fullName || '',
+      birthDate: emp.birthDate ? new Date(emp.birthDate) : '',
+      storeId: emp.storeId || '',
+      jobType: emp.jobType || JOB.STAFF,
+      roleFlagsJson: emp.roleFlagsJson || '',
+      email: emp.email || '',
+      active: emp.active !== false,
+      hireDate: emp.hireDate ? new Date(emp.hireDate) : new Date(),
+      leaveDate: emp.leaveDate ? new Date(emp.leaveDate) : '',
+      pwResetRequired: true,
+      updatedAt: new Date()
+    };
+    appendObj_(SHEET.EMPLOYEES, row);
+    audit_(actor.employeeId, 'EMP_CREATE', emp.employeeId, '');
+    return ok_({ mode: 'create' });
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+/* ===========================================================================
+ *  10. 提出書類管理
+ * =========================================================================== */
+
+/** 役職フィルタ: targetJobTypes (JSON配列) に jobType が含まれるか */
+function isDocTargetedTo_(targetJobTypesJson, jobType) {
+  if (!targetJobTypesJson) return true; // 空欄は全員対象
+  try {
+    const arr = JSON.parse(targetJobTypesJson);
+    if (!Array.isArray(arr) || arr.length === 0) return true;
+    return arr.indexOf(jobType) >= 0;
+  } catch (_) {
+    return true;
+  }
+}
+
+function listDocuments(token) {
+  try {
+    requireAuth_(token);
+    const docs = readAll_(SHEET.DOCUMENTS)
+      .filter(d => d.active !== false)
+      .map(d => {
+        let targets = [];
+        try { targets = JSON.parse(d.targetJobTypes || '[]') || []; } catch (_) {}
+        return {
+          documentId: d.documentId,
+          name: d.name,
+          description: d.description,
+          dueDate: toIsoDate_(d.dueDate),
+          targetJobTypes: targets,
+          active: d.active !== false,
+          createdAt: toIsoDateTime_(d.createdAt),
+          updatedAt: toIsoDateTime_(d.updatedAt)
+        };
+      })
+      .sort((a, b) => (a.dueDate < b.dueDate ? -1 : a.dueDate > b.dueDate ? 1 : 0));
+    return ok_({ list: docs });
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+function createDocument(token, payload) {
+  try {
+    const actor = requirePerm_(token, 'masterEdit');
+    if (!payload || !payload.name) return err_('INVALID', '書類名は必須です');
+    const row = {
+      documentId: 'D' + Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyMMddHHmmss'),
+      name: payload.name,
+      description: payload.description || '',
+      dueDate: payload.dueDate ? new Date(payload.dueDate) : '',
+      targetJobTypes: JSON.stringify(Array.isArray(payload.targetJobTypes) ? payload.targetJobTypes : []),
+      active: payload.active !== false,
+      createdAt: new Date(),
+      updatedAt: new Date()
+    };
+    appendObj_(SHEET.DOCUMENTS, row);
+    audit_(actor.employeeId, 'DOC_CREATE', row.documentId, payload.name);
+    return ok_({ documentId: row.documentId });
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+function updateDocument(token, documentId, payload) {
+  try {
+    const actor = requirePerm_(token, 'masterEdit');
+    if (!payload || !payload.name) return err_('INVALID', '書類名は必須です');
+    const found = findRow_(SHEET.DOCUMENTS, o => String(o.documentId) === String(documentId));
+    if (!found) return err_('NOT_FOUND', '書類が見つかりません');
+    const updated = Object.assign({}, found.obj, {
+      name: payload.name,
+      description: payload.description || '',
+      dueDate: payload.dueDate ? new Date(payload.dueDate) : '',
+      targetJobTypes: JSON.stringify(Array.isArray(payload.targetJobTypes) ? payload.targetJobTypes : []),
+      active: payload.active !== false,
+      updatedAt: new Date()
+    });
+    updateRow_(SHEET.DOCUMENTS, found.rowIndex, updated);
+    audit_(actor.employeeId, 'DOC_UPDATE', documentId, payload.name);
+    return ok_();
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+function deleteDocument(token, documentId) {
+  try {
+    const actor = requirePerm_(token, 'masterEdit');
+    const found = findRow_(SHEET.DOCUMENTS, o => String(o.documentId) === String(documentId));
+    if (!found) return err_('NOT_FOUND', '書類が見つかりません');
+    // 関連する提出記録も削除
+    deleteRowsWhere_(SHEET.SUBMISSIONS, o => String(o.documentId) === String(documentId));
+    const sh = getSheet_(SHEET.DOCUMENTS);
+    sh.deleteRow(found.rowIndex);
+    audit_(actor.employeeId, 'DOC_DELETE', documentId, '');
+    return ok_();
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+/** 自分が提出すべき書類の一覧（一般社員ビュー） */
+function listMyDocuments(token) {
+  try {
+    const { employee } = requireAuth_(token);
+    const docs = readAll_(SHEET.DOCUMENTS).filter(d => d.active !== false);
+    const submissions = readAll_(SHEET.SUBMISSIONS)
+      .filter(s => String(s.employeeId) === String(employee.employeeId));
+    const subByDoc = {};
+    submissions.forEach(s => { subByDoc[s.documentId] = s; });
+
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+
+    const list = docs
+      .filter(d => isDocTargetedTo_(d.targetJobTypes, employee.jobType))
+      .map(d => {
+        const sub = subByDoc[d.documentId];
+        const submitted = !!(sub && sub.status === 'submitted');
+        const dueIso = toIsoDate_(d.dueDate);
+        const dueDate = d.dueDate ? new Date(d.dueDate) : null;
+        const overdue = !submitted && dueDate && dueDate < today;
+        return {
+          documentId: d.documentId,
+          name: d.name,
+          description: d.description,
+          dueDate: dueIso,
+          submitted: submitted,
+          submittedAt: sub ? toIsoDateTime_(sub.confirmedAt) : '',
+          overdue: overdue
+        };
+      })
+      .sort((a, b) => {
+        // 未提出超過 → 未提出 → 提出済み の順、各内で期限昇順
+        const aRank = a.submitted ? 2 : (a.overdue ? 0 : 1);
+        const bRank = b.submitted ? 2 : (b.overdue ? 0 : 1);
+        if (aRank !== bRank) return aRank - bRank;
+        return a.dueDate < b.dueDate ? -1 : a.dueDate > b.dueDate ? 1 : 0;
+      });
+
+    return ok_({ list });
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+/** 社員×書類のマトリクス（管理者ビュー） */
+function listSubmissionMatrix(token) {
+  try {
+    requirePerm_(token, 'masterEdit');
+    const docs = readAll_(SHEET.DOCUMENTS).filter(d => d.active !== false);
+    const employees = readAll_(SHEET.EMPLOYEES).filter(e => e.active !== false);
+    const stores = readAll_(SHEET.STORES);
+    const storeMap = {}; stores.forEach(s => storeMap[s.storeId] = s.storeName);
+    const submissions = readAll_(SHEET.SUBMISSIONS);
+
+    // submission lookup: subMap[employeeId][documentId] = submission
+    const subMap = {};
+    submissions.forEach(s => {
+      if (!subMap[s.employeeId]) subMap[s.employeeId] = {};
+      subMap[s.employeeId][s.documentId] = s;
+    });
+
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+
+    const docList = docs.map(d => ({
+      documentId: d.documentId,
+      name: d.name,
+      dueDate: toIsoDate_(d.dueDate),
+      targetJobTypes: (function() {
+        try { return JSON.parse(d.targetJobTypes || '[]') || []; } catch (_) { return []; }
+      })()
+    }));
+
+    const rows = employees.map(emp => {
+      const cells = docList.map(d => {
+        const targeted = isDocTargetedTo_(d.targetJobTypes && d.targetJobTypes.length > 0 ? JSON.stringify(d.targetJobTypes) : '', emp.jobType);
+        if (!targeted) return { documentId: d.documentId, applicable: false };
+        const sub = (subMap[emp.employeeId] || {})[d.documentId];
+        const submitted = !!(sub && sub.status === 'submitted');
+        const dueDate = d.dueDate ? new Date(d.dueDate) : null;
+        const overdue = !submitted && dueDate && dueDate < today;
+        return {
+          documentId: d.documentId,
+          applicable: true,
+          submitted: submitted,
+          submittedAt: sub ? toIsoDateTime_(sub.confirmedAt) : '',
+          confirmedBy: sub ? sub.confirmedBy : '',
+          overdue: overdue
+        };
+      });
+      return {
+        employeeId: emp.employeeId,
+        fullName: emp.fullName,
+        jobType: emp.jobType,
+        storeName: storeMap[emp.storeId] || ''
+      };
+    });
+
+    // 行列構造で返す
+    const matrix = employees.map((emp, idx) => ({
+      employeeId: emp.employeeId,
+      fullName: emp.fullName,
+      jobType: emp.jobType,
+      storeId: emp.storeId || '',
+      storeName: storeMap[emp.storeId] || '',
+      cells: docList.map(d => {
+        const targeted = isDocTargetedTo_(JSON.stringify(d.targetJobTypes || []), emp.jobType);
+        if (!targeted) return { documentId: d.documentId, applicable: false };
+        const sub = (subMap[emp.employeeId] || {})[d.documentId];
+        const submitted = !!(sub && sub.status === 'submitted');
+        const dueDate = d.dueDate ? new Date(d.dueDate) : null;
+        const overdue = !submitted && dueDate && dueDate < today;
+        return {
+          documentId: d.documentId,
+          applicable: true,
+          submitted: submitted,
+          submittedAt: sub ? toIsoDateTime_(sub.confirmedAt) : '',
+          overdue: overdue
+        };
+      })
+    }));
+
+    return ok_({ documents: docList, employees: matrix });
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+function markSubmitted(token, employeeId, documentId) {
+  const lock = LockService.getScriptLock();
+  try {
+    if (!lock.tryLock(10000)) return err_('BUSY', '処理中です');
+    const actor = requirePerm_(token, 'masterEdit');
+    const doc = findRow_(SHEET.DOCUMENTS, o => String(o.documentId) === String(documentId));
+    if (!doc) return err_('NOT_FOUND', '書類が見つかりません');
+    const emp = findRow_(SHEET.EMPLOYEES, o => String(o.employeeId) === String(employeeId));
+    if (!emp) return err_('NOT_FOUND', '社員が見つかりません');
+
+    const existing = findRow_(SHEET.SUBMISSIONS, o =>
+      String(o.documentId) === String(documentId) && String(o.employeeId) === String(employeeId));
+    if (existing) {
+      updateRow_(SHEET.SUBMISSIONS, existing.rowIndex, Object.assign({}, existing.obj, {
+        status: 'submitted',
+        confirmedAt: new Date(),
+        confirmedBy: actor.employeeId
+      }));
+    } else {
+      appendObj_(SHEET.SUBMISSIONS, {
+        submissionId: uuid_(),
+        documentId: documentId,
+        employeeId: employeeId,
+        status: 'submitted',
+        confirmedAt: new Date(),
+        confirmedBy: actor.employeeId,
+        note: ''
+      });
+    }
+    audit_(actor.employeeId, 'DOC_SUBMIT_MARK', documentId, employeeId);
+    return ok_();
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  } finally {
+    try { lock.releaseLock(); } catch (_) {}
+  }
+}
+
+function unmarkSubmitted(token, employeeId, documentId) {
+  try {
+    const actor = requirePerm_(token, 'masterEdit');
+    const existing = findRow_(SHEET.SUBMISSIONS, o =>
+      String(o.documentId) === String(documentId) && String(o.employeeId) === String(employeeId));
+    if (!existing) return ok_(); // 元から未提出なので何もしない
+    const sh = getSheet_(SHEET.SUBMISSIONS);
+    sh.deleteRow(existing.rowIndex);
+    audit_(actor.employeeId, 'DOC_SUBMIT_UNMARK', documentId, employeeId);
+    return ok_();
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  }
+}
+
+/** Top画面バッジ用: 自分の未提出件数 */
+function countMyPending_(employee) {
+  const docs = readAll_(SHEET.DOCUMENTS).filter(d => d.active !== false);
+  const submissions = readAll_(SHEET.SUBMISSIONS)
+    .filter(s => String(s.employeeId) === String(employee.employeeId) && s.status === 'submitted');
+  const submittedIds = {};
+  submissions.forEach(s => { submittedIds[s.documentId] = true; });
+
+  return docs.filter(d => {
+    if (!isDocTargetedTo_(d.targetJobTypes, employee.jobType)) return false;
+    return !submittedIds[d.documentId];
+  }).length;
+}
