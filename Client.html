@@ -27,7 +27,7 @@ const DEMO_PROFILE = {
   jobType: '店長',
   email: 'taro.yamada@example.com',
   hireDate: '2018-04-01',
-  flags: { masterEdit: false, helpPost: true, noticePost: true, requestView: false, commentPost: true }
+  flags: { masterEdit: true, helpPost: true, noticePost: true, requestView: true, commentPost: true }
 };
 
 const DEMO_HELP = [];
@@ -119,6 +119,9 @@ function applyRoleVisibility() {
   // ヘルプ募集投稿は管理者のみ（helpPost=true は管理者だけが持つ）
   $('#helpNewBtn').classList.toggle('hidden', !f.helpPost);
   $('#noticeNewBtn').classList.toggle('hidden', !f.noticePost);
+  // 社員管理は jobType=管理者 のみ（部長/室長も「管理者」扱い）
+  const navEmp = $('#navEmployees');
+  if (navEmp) navEmp.classList.toggle('hidden', !isTrueAdmin_());
 }
 
 function setView(name) {
@@ -134,6 +137,7 @@ function setView(name) {
   else if (name === 'help') loadHelp();
   else if (name === 'notice') loadNotices();
   else if (name === 'docs') loadDocsView();
+  else if (name === 'employees') loadEmployeesView();
 }
 
 /* =========================================================
@@ -340,8 +344,8 @@ async function loadHelp() {
 }
 
 function renderMyHelpStatus() {
-  // 管理者は希望出ししない想定なので非表示
-  if (isAdmin_()) {
+  // 管理者(jobType=管理者)は自身で立候補しないので非表示。店長は立候補可なので表示。
+  if (isTrueAdmin_()) {
     $('#myHelpStatus').classList.add('hidden');
     return;
   }
@@ -479,18 +483,24 @@ function openHelpDayModal(dateStr) {
   const reqs = helpCache.filter(r => r.helpDate === dateStr);
   if (reqs.length === 0) return;
 
-  const isAdmin = isAdmin_();
+  const canManage = isAdmin_();           // 管理者+店長
+  const canApply = !isTrueAdmin_();        // 管理者(jobType)以外は立候補可
   const html = reqs.map(r => {
     const filled = r.acceptedCount >= r.requiredCount;
     const timeStr = (r.startTime && r.endTime) ? `${r.startTime} - ${r.endTime}` : (r.startTime || '時間未指定');
     const btns = [];
-    if (isAdmin) {
+    if (canManage) {
       btns.push(`<button class="ghost" data-apps="${esc(r.requestId)}">希望者一覧 (${r.applicationCount})</button>`);
-      btns.push(`<button class="ghost" data-close="${esc(r.requestId)}">締切る</button>`);
-    } else if (r.appliedByMe) {
-      btns.push(`<button class="ghost" data-cancel-app="${esc(r.myApplicationId)}">希望を取消</button>`);
-    } else {
-      btns.push(`<button class="primary" data-apply="${esc(r.requestId)}">シフト希望を出す</button>`);
+      if (r.status === 'open') {
+        btns.push(`<button class="ghost" data-close="${esc(r.requestId)}">締切る</button>`);
+      }
+    }
+    if (canApply) {
+      if (r.appliedByMe) {
+        btns.push(`<button class="ghost" data-cancel-app="${esc(r.myApplicationId)}">希望を取消</button>`);
+      } else if (r.status === 'open' && !filled) {
+        btns.push(`<button class="primary" data-apply="${esc(r.requestId)}">シフト希望を出す</button>`);
+      }
     }
     return `
       <div class="help-day-item">
@@ -628,6 +638,41 @@ async function decide(applicationId, decision, requestId) {
 /* =========================================================
  *  ④ お知らせ
  * ========================================================= */
+function scopeTagHtml_(n) {
+  if (n.scope === 'all') {
+    return `<span class="scope-tag scope-all">🏢 ${esc(n.scopeLabel || '全社')}</span>`;
+  }
+  const color = ensureStoreColor_(n.scope);
+  return `<span class="scope-tag" style="background:${color};">🏪 ${esc(n.scopeLabel || n.scope)}</span>`;
+}
+
+function renderNoticeCard_(n) {
+  return `
+    <div class="notice-card ${n.pinned ? 'pinned' : ''}" data-open="${esc(n.noticeId)}">
+      <div class="title-row">
+        <h4>${n.pinned ? '<span class="badge pin">★ ピン留め</span> ' : ''}${esc(n.title)}</h4>
+        ${n.read ? '<span class="badge read">既読</span>' : '<span class="badge unread">未読</span>'}
+      </div>
+      <div class="meta-row">
+        ${scopeTagHtml_(n)}
+        <span class="meta">${esc(n.postedByName)} / ${esc(n.createdAt)}</span>
+      </div>
+      <div>${esc(n.bodyExcerpt)}${n.bodyExcerpt.length >= 80 ? '…' : ''}</div>
+      ${renderReactionsSummary_(n.reactions)}
+    </div>
+  `;
+}
+
+function renderNoticeSection_(title, emoji, items) {
+  if (!items || items.length === 0) return '';
+  return `
+    <section class="notice-section">
+      <h3 class="notice-section-title">${emoji} ${esc(title)} <span class="muted">(${items.length})</span></h3>
+      ${items.map(renderNoticeCard_).join('')}
+    </section>
+  `;
+}
+
 async function loadNotices() {
   let list;
   if (DEMO) {
@@ -641,16 +686,21 @@ async function loadNotices() {
   if (list.length === 0) {
     box.innerHTML = '<div class="muted">お知らせはまだありません。</div>';
   } else {
-    box.innerHTML = list.map(n => `
-      <div class="notice-card ${n.pinned ? 'pinned' : ''}" data-open="${esc(n.noticeId)}">
-        <div class="title-row">
-          <h4>${n.pinned ? '<span class="badge pin">★ ピン留め</span> ' : ''}${esc(n.title)}</h4>
-          ${n.read ? '<span class="badge read">既読</span>' : '<span class="badge unread">未読</span>'}
-        </div>
-        <div class="meta">${esc(n.scopeLabel)} / ${esc(n.postedByName)} / ${esc(n.createdAt)}</div>
-        <div>${esc(n.bodyExcerpt)}${n.bodyExcerpt.length >= 80 ? '…' : ''}</div>
-      </div>
-    `).join('');
+    const myStoreIds = myStoreIds_();
+    const pinned = list.filter(n => n.pinned);
+    const allScope = list.filter(n => !n.pinned && n.scope === 'all');
+    const myScope = list.filter(n =>
+      !n.pinned && n.scope !== 'all' && myStoreIds.indexOf(String(n.scope)) >= 0);
+    const other = list.filter(n =>
+      !n.pinned && n.scope !== 'all' && myStoreIds.indexOf(String(n.scope)) < 0);
+
+    box.innerHTML = [
+      renderNoticeSection_('ピン留め', '📌', pinned),
+      renderNoticeSection_('全社向け', '🏢', allScope),
+      renderNoticeSection_('自店舗向け', '🏪', myScope),
+      renderNoticeSection_('他店舗向け', '🏬', other)
+    ].join('') || '<div class="muted">お知らせはまだありません。</div>';
+
     $all('[data-open]').forEach(c => c.addEventListener('click', () => openNotice(c.dataset.open)));
   }
   await loadStoresForScope();
@@ -770,10 +820,14 @@ async function openNotice(noticeId) {
 
   $('#noticeDetail').innerHTML = `
     <h3>${n.pinned ? '<span class="badge pin">★</span> ' : ''}${esc(n.title)}</h3>
-    <div class="meta">${esc(n.postedByName)} / ${esc(n.createdAt)} ${updatedNote}</div>
+    <div class="meta-row">
+      ${scopeTagHtml_(n)}
+      <span class="meta">${esc(n.postedByName)} / ${esc(n.createdAt)} ${updatedNote}</span>
+    </div>
     <div style="white-space:pre-wrap; margin: 12px 0;">${esc(n.body)}</div>
     ${imageHtml}
     ${otherHtml ? `<div class="attachments">${otherHtml}</div>` : ''}
+    ${renderReactionsPicker_(n)}
     <div class="row-gap">
       ${n.canEdit ? `<button class="ghost" id="noticeEditBtn">編集</button>` : ''}
       ${n.canEdit ? `<button class="ghost" id="noticePinBtn">${n.pinned ? '★ ピン留めを解除' : '★ ピン留めする'}</button>` : ''}
@@ -794,6 +848,8 @@ async function openNotice(noticeId) {
   $('#noticeModal').classList.remove('hidden');
 
   $all('.image-thumbs .thumb').forEach(t => t.addEventListener('click', () => openLightbox(t.dataset.img)));
+
+  $all('[data-react]').forEach(b => b.addEventListener('click', () => onReactionClick_(b)));
 
   $('#commentSubmit').addEventListener('click', async () => {
     const body = $('#commentBody').value.trim();
@@ -853,6 +909,64 @@ async function openNotice(noticeId) {
 }
 
 function closeNoticeModal() { $('#noticeModal').classList.add('hidden'); }
+
+/** カード下部に出す簡易サマリ。押したことがあるものはハイライト */
+function renderReactionsSummary_(reactions) {
+  if (!reactions || reactions.length === 0) return '';
+  const items = reactions.filter(r => r.count > 0);
+  if (items.length === 0) return '';
+  return `<div class="reactions-summary">${
+    items.map(r =>
+      `<span class="reaction-chip ${r.mine ? 'mine' : ''}">${r.emoji} ${r.count}</span>`
+    ).join('')
+  }</div>`;
+}
+
+/** 詳細モーダル用：ピッカー＋押下者ポップオーバー */
+function renderReactionsPicker_(n) {
+  const reactions = n.reactions || [];
+  const chips = reactions.map(r => `
+    <button type="button" class="reaction-chip-btn ${r.mine ? 'mine' : ''}"
+            data-react="${esc(r.emoji)}" aria-pressed="${r.mine ? 'true' : 'false'}"
+            data-notice="${esc(n.noticeId)}">
+      <span class="emoji">${r.emoji}</span>
+      <span class="count">${r.count}</span>
+    </button>
+  `).join('');
+
+  const lists = reactions.filter(r => r.count > 0).map(r => `
+    <div class="reaction-userlist">
+      <strong>${r.emoji} ${r.count}人</strong>
+      <span>${r.users.map(u => esc(u.fullName)).join('、 ')}</span>
+    </div>
+  `).join('');
+
+  return `
+    <div class="reactions-block">
+      <div class="reactions-label">確認・リアクション</div>
+      <div class="reaction-row">${chips}</div>
+      <div class="reaction-userlists">${lists}</div>
+    </div>
+  `;
+}
+
+async function onReactionClick_(btn) {
+  const noticeId = btn.dataset.notice;
+  const emoji = btn.dataset.react;
+  if (!noticeId || !emoji) return;
+  btn.disabled = true;
+  try {
+    const r = await api('toggleNoticeReaction', noticeId, emoji);
+    if (r && r.ok) {
+      // 再オープンで全UIを最新化（押下者リスト含む）
+      await openNotice(noticeId);
+    } else if (r && r.error) {
+      toast(r.error.message || 'リアクションを更新できません', 'error');
+    }
+  } finally {
+    btn.disabled = false;
+  }
+}
 
 /** Drive fileId からサムネイル/プレビュー画像URLを生成 */
 function driveImageUrl_(fileId, size) {
@@ -1062,6 +1176,246 @@ function isAdmin_() {
   return !!(App.profile && App.profile.flags && App.profile.flags.masterEdit);
 }
 
+function isTrueAdmin_() {
+  return !!(App.profile && App.profile.jobType === '管理者');
+}
+
+/** 自分が紐づく店舗ID（主店舗 + 兼務店舗）の配列 */
+function myStoreIds_() {
+  if (!App.profile) return [];
+  const primary = App.profile.storeId ? [String(App.profile.storeId)] : [];
+  const secondary = Array.isArray(App.profile.secondaryStoreIds)
+    ? App.profile.secondaryStoreIds.map(String) : [];
+  const set = {};
+  primary.concat(secondary).forEach(id => { if (id) set[id] = true; });
+  return Object.keys(set);
+}
+
+/* =========================================================
+ *  ⑥ 社員管理（管理者のみ）
+ * ========================================================= */
+const POSITION_LABELS = [
+  '管理者', '部長', '室長', '店長', 'サブマネージャー',
+  '正社員', 'アルバイト', 'その他'
+];
+
+const POSITION_TO_JOB = {
+  '管理者': '管理者',
+  '部長': '管理者',
+  '室長': '管理者',
+  '店長': '店長',
+  'サブマネージャー': '店長',
+  '正社員': '正社員',
+  'アルバイト': 'アルバイト',
+  'その他': '正社員'
+};
+
+const EmpState = {
+  list: [],
+  stores: [],
+  loaded: false
+};
+
+async function loadEmployeesView() {
+  if (!isTrueAdmin_()) {
+    $('#empListArea').innerHTML = '<div class="muted">この画面は管理者のみ閲覧できます。</div>';
+    return;
+  }
+  await ensureEmployeeStores_();
+  populateEmpPositionFilter_();
+  await reloadEmployees();
+}
+
+async function ensureEmployeeStores_() {
+  if (EmpState.stores.length > 0) return;
+  const r = await api('listStores');
+  if (r && r.ok) EmpState.stores = r.data.list || [];
+}
+
+function populateEmpPositionFilter_() {
+  const sel = $('#empPositionFilter');
+  if (!sel || sel.dataset.filled === '1') return;
+  POSITION_LABELS.forEach(p => {
+    const o = document.createElement('option');
+    o.value = p; o.textContent = p;
+    sel.appendChild(o);
+  });
+  sel.dataset.filled = '1';
+}
+
+async function reloadEmployees() {
+  $('#empListArea').innerHTML = '<div class="muted">読み込み中...</div>';
+  const r = await api('listEmployees');
+  if (!r || !r.ok) {
+    $('#empListArea').innerHTML = '<div class="error-text">取得に失敗しました</div>';
+    return;
+  }
+  EmpState.list = r.data.list || [];
+  EmpState.loaded = true;
+  renderEmployeesTable_();
+}
+
+function renderEmployeesTable_() {
+  const q = ($('#empSearch') && $('#empSearch').value || '').trim().toLowerCase();
+  const pos = ($('#empPositionFilter') && $('#empPositionFilter').value) || '';
+  const storeMap = {};
+  EmpState.stores.forEach(s => { storeMap[String(s.storeId)] = s.storeName; });
+
+  const filtered = EmpState.list.filter(e => {
+    if (pos && e.positionLabel !== pos) return false;
+    if (!q) return true;
+    return (String(e.fullName || '').toLowerCase().indexOf(q) >= 0)
+        || (String(e.employeeId || '').toLowerCase().indexOf(q) >= 0)
+        || (String(e.email || '').toLowerCase().indexOf(q) >= 0);
+  });
+
+  if (filtered.length === 0) {
+    $('#empListArea').innerHTML = '<div class="muted">該当する社員はいません。</div>';
+    return;
+  }
+
+  const rows = filtered.map(e => {
+    const stores = [];
+    if (e.storeId) stores.push(storeMap[e.storeId] || e.storeId);
+    (e.secondaryStoreIds || []).forEach(sid => {
+      stores.push(storeMap[sid] || sid);
+    });
+    const storeText = stores.length ? esc(stores.join(' / ')) : '<span class="muted">―</span>';
+    const positionText = e.positionLabel || e.jobType || '';
+    const statusBadge = e.active
+      ? (e.pwResetRequired ? '<span class="badge unread">未ログイン</span>' : '<span class="badge read">有効</span>')
+      : '<span class="badge">無効</span>';
+    return `
+      <tr>
+        <td>${esc(e.employeeId)}</td>
+        <td>${esc(e.fullName)}</td>
+        <td>${esc(positionText)}</td>
+        <td>${storeText}</td>
+        <td class="email-cell">${esc(e.email || '')}</td>
+        <td>${statusBadge}</td>
+        <td><button class="small-btn ghost" data-emp-resend="${esc(e.employeeId)}">メール再送</button></td>
+      </tr>`;
+  }).join('');
+
+  $('#empListArea').innerHTML = `
+    <div class="emp-table-wrap">
+      <table class="emp-table">
+        <thead>
+          <tr>
+            <th>社員ID</th><th>氏名</th><th>役職</th><th>主店舗 / 兼務店舗</th>
+            <th>メール</th><th>状態</th><th></th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>`;
+
+  $all('[data-emp-resend]').forEach(b =>
+    b.addEventListener('click', () => onResendWelcome_(b.dataset.empResend)));
+}
+
+async function onResendWelcome_(empId) {
+  const target = EmpState.list.find(e => String(e.employeeId) === String(empId));
+  const name = target ? target.fullName : empId;
+  if (!confirm(`${name} さんに初回ログインメールを再送信します。\nパスワードはリセットされます。よろしいですか？`)) return;
+  const r = await api('resendWelcomeEmail', empId);
+  if (r && r.ok) {
+    toast('メールを送信しました', 'ok');
+    reloadEmployees();
+  }
+}
+
+function openEmpForm() {
+  if (!isTrueAdmin_()) { toast('この操作は管理者のみ可能です', 'error'); return; }
+  // 役職 select を埋める
+  const posSel = $('#empPosition');
+  if (posSel.dataset.filled !== '1') {
+    POSITION_LABELS.forEach(p => {
+      const o = document.createElement('option');
+      o.value = p; o.textContent = p;
+      posSel.appendChild(o);
+    });
+    posSel.dataset.filled = '1';
+  }
+  // 主店舗 select
+  const priSel = $('#empPrimaryStore');
+  priSel.innerHTML = '<option value="">（未設定）</option>';
+  EmpState.stores.forEach(s => {
+    const o = document.createElement('option');
+    o.value = s.storeId; o.textContent = s.storeName;
+    priSel.appendChild(o);
+  });
+  // 兼務店舗
+  renderSecondaryStoreChecks_();
+  priSel.addEventListener('change', renderSecondaryStoreChecks_);
+
+  // リセット
+  $('#empName').value = '';
+  $('#empEmail').value = '';
+  $('#empPosition').value = '';
+  $('#empPrimaryStore').value = '';
+  $('#empError').textContent = '';
+
+  $('#empModal').classList.remove('hidden');
+}
+
+function closeEmpForm() { $('#empModal').classList.add('hidden'); }
+
+function renderSecondaryStoreChecks_() {
+  const primary = $('#empPrimaryStore').value;
+  const box = $('#empSecondaryStores');
+  if (!box) return;
+  if (EmpState.stores.length === 0) {
+    box.innerHTML = '<div class="muted small">店舗マスタが空です</div>';
+    return;
+  }
+  const html = EmpState.stores
+    .filter(s => String(s.storeId) !== String(primary))
+    .map(s => `
+      <label class="store-check">
+        <input type="checkbox" data-store-id="${esc(s.storeId)}">
+        <span>${esc(s.storeName)}</span>
+      </label>
+    `).join('');
+  box.innerHTML = html || '<div class="muted small">兼務できる店舗がありません</div>';
+}
+
+function readSecondaryStoreIds_() {
+  return $all('#empSecondaryStores input[type="checkbox"]')
+    .filter(i => i.checked)
+    .map(i => i.dataset.storeId);
+}
+
+async function submitEmpForm() {
+  const fullName = $('#empName').value.trim();
+  const email = $('#empEmail').value.trim();
+  const positionLabel = $('#empPosition').value;
+  const primaryStoreId = $('#empPrimaryStore').value;
+  const secondaryStoreIds = readSecondaryStoreIds_();
+
+  $('#empError').textContent = '';
+  if (!fullName) return ($('#empError').textContent = '氏名を入力してください');
+  if (!email) return ($('#empError').textContent = 'メールアドレスを入力してください');
+  if (!positionLabel) return ($('#empError').textContent = '役職を選択してください');
+
+  $('#empSubmit').disabled = true;
+  try {
+    const r = await api('createEmployeeWithEmail', {
+      fullName, email, positionLabel, primaryStoreId, secondaryStoreIds
+    });
+    if (!r || !r.ok) return;
+    if (r.data && r.data.mailSent === false) {
+      toast(`登録しました（社員ID: ${r.data.employeeId}）。メール送信は失敗しました`, 'error');
+    } else {
+      toast(`登録 + メール送信しました（社員ID: ${r.data.employeeId}）`, 'ok');
+    }
+    closeEmpForm();
+    reloadEmployees();
+  } finally {
+    $('#empSubmit').disabled = false;
+  }
+}
+
 function openDocCreateForm() {
   if (!isAdmin_()) { toast('この操作は管理者のみ可能です', 'error'); return; }
   editingDocumentId = null;
@@ -1176,6 +1530,15 @@ document.addEventListener('DOMContentLoaded', async () => {
   bind_('#docCancel', 'click', () => showDocForm(false));
   bind_('#docSubmit', 'click', submitDoc);
   bind_('#pendingDocBadge', 'click', () => setView('docs'));
+
+  // 社員管理
+  bind_('#empReloadBtn', 'click', reloadEmployees);
+  bind_('#empNewBtn', 'click', openEmpForm);
+  bind_('#empClose', 'click', closeEmpForm);
+  bind_('#empCancel', 'click', closeEmpForm);
+  bind_('#empSubmit', 'click', submitEmpForm);
+  bind_('#empSearch', 'input', renderEmployeesTable_);
+  bind_('#empPositionFilter', 'change', renderEmployeesTable_);
 
   // DEMO モード: ログインをスキップしてポータルを表示
   if (DEMO) {

@@ -25,6 +25,7 @@ const SHEET = {
   NOTICES: 'Notices',
   NOTICE_COMMENTS: 'NoticeComments',
   NOTICE_READS: 'NoticeReads',
+  NOTICE_REACTIONS: 'NoticeReactions',
   DOCUMENTS: '書類マスタ',
   SUBMISSIONS: '提出記録',
   AUDIT_LOG: 'AuditLog'
@@ -34,7 +35,9 @@ const HEADERS = {
   '社員マスタ': [
     'employeeId','passwordHash','salt','fullName','birthDate','storeId',
     'jobType','roleFlagsJson','email','active','hireDate','leaveDate',
-    'pwResetRequired','tempPassword','updatedAt'
+    'pwResetRequired','tempPassword','updatedAt',
+    // ↓ 2026-05 追加: 役職表示名 と 兼務店舗（JSON配列）
+    'positionLabel','secondaryStoreIds'
   ],
   Stores: ['storeId','storeName'],
   HelpRequests: ['requestId','storeId','postedBy','helpDate','startTime','endTime','requiredCount','description','status','createdAt'],
@@ -42,6 +45,7 @@ const HEADERS = {
   Notices: ['noticeId','title','body','scope','postedBy','attachmentUrls','pinned','createdAt','updatedAt'],
   NoticeComments: ['commentId','noticeId','authorId','body','createdAt'],
   NoticeReads: ['noticeId','employeeId','readAt'],
+  NoticeReactions: ['reactionId','noticeId','employeeId','emoji','createdAt'],
   '書類マスタ': ['documentId','name','description','dueDate','targetJobTypes','active','createdAt','updatedAt'],
   '提出記録': ['submissionId','documentId','employeeId','status','confirmedAt','confirmedBy','note'],
   AuditLog: ['timestamp','actor','action','target','detail']
@@ -60,6 +64,29 @@ const JOB = {
   PARTTIME: 'アルバイト'
 };
 
+/**
+ * 役職（表示名）→ 権限(jobType) の対応。
+ * 役職は表示用ラベルとして自由に増やし、権限判定は jobType を見る方針。
+ *  - 部長 / 室長 は 管理者扱い
+ *  - サブマネージャー は 店長扱い
+ */
+const POSITION_LABELS = [
+  '管理者', '部長', '室長',
+  '店長', 'サブマネージャー',
+  '正社員', 'アルバイト', 'その他'
+];
+
+const POSITION_TO_JOB = {
+  '管理者': JOB.ADMIN,
+  '部長': JOB.ADMIN,
+  '室長': JOB.ADMIN,
+  '店長': JOB.MANAGER,
+  'サブマネージャー': JOB.MANAGER,
+  '正社員': JOB.STAFF,
+  'アルバイト': JOB.PARTTIME,
+  'その他': JOB.STAFF
+};
+
 const SESSION_TTL_SEC = 21600; // 6時間
 const SESSION_CACHE_PREFIX = 'sess:';
 const MIN_PW_LENGTH = 8;
@@ -67,6 +94,9 @@ const PW_RESET_COOLDOWN_SEC = 60;
 const PW_RESET_CACHE_PREFIX = 'pwreset:';
 const NOTICE_MAX_ATTACHMENTS = 5;
 const NOTICE_MAX_ATTACHMENT_TOTAL_BYTES = 20 * 1024 * 1024;
+
+/** お知らせリアクションで使用できる絵文字（固定セット） */
+const NOTICE_REACTION_EMOJIS = ['✅', '👍', '🙏', '👀', '🎉'];
 
 function getProp_(key) {
   return PropertiesService.getScriptProperties().getProperty(key);
@@ -96,6 +126,24 @@ function readAll_(name) {
   if (values.length < 2) return [];
   const headers = values[0];
   return values.slice(1).map(row => rowToObj_(headers, row));
+}
+
+/**
+ * 既存シートに HEADERS[name] にあるが現在のシートヘッダに無い列を末尾に追加する。
+ * 既にデータが入っている運用中シートに新カラムを足すための後方互換マイグレーション。
+ * setupSheets() と社員系オペレーションの先頭で安全に呼べる。
+ */
+function ensureColumns_(name) {
+  const want = HEADERS[name];
+  if (!want) return;
+  const sh = getSheet_(name);
+  const lastCol = Math.max(sh.getLastColumn(), 1);
+  const existing = sh.getRange(1, 1, 1, lastCol).getValues()[0];
+  const missing = want.filter(h => existing.indexOf(h) < 0 && h !== '');
+  if (missing.length === 0) return;
+  sh.getRange(1, lastCol + 1, 1, missing.length)
+    .setValues([missing])
+    .setFontWeight('bold');
 }
 
 function rowToObj_(headers, row) {
@@ -191,9 +239,12 @@ function toIsoDateTime_(d) {
   return Utilities.formatDate(dt, 'Asia/Tokyo', "yyyy-MM-dd'T'HH:mm:ss");
 }
 
-/** 初期セットアップ用: 8シートを雛形付きで作成 */
+/** 初期セットアップ用: 各シートを雛形付きで作成し、欠けているカラムを追加 */
 function setupSheets() {
-  Object.values(SHEET).forEach(n => getSheet_(n));
+  Object.values(SHEET).forEach(n => {
+    getSheet_(n);
+    ensureColumns_(n);
+  });
   return 'Sheets ready: ' + Object.values(SHEET).join(', ');
 }
 
@@ -241,21 +292,12 @@ function authorizeAllScopes() {
  * =========================================================================== */
 
 function defaultFlagsForJob_(jobType) {
-  if (jobType === JOB.ADMIN) {
+  if (jobType === JOB.ADMIN || jobType === JOB.MANAGER) {
     return {
       masterEdit: true,
       helpPost: true,
       noticePost: true,
       requestView: true,
-      commentPost: true
-    };
-  }
-  if (jobType === JOB.MANAGER) {
-    return {
-      masterEdit: false,
-      helpPost: true,
-      noticePost: true,
-      requestView: false,
       commentPost: true
     };
   }
@@ -279,13 +321,43 @@ function effectiveFlags_(employee) {
   const defaults = defaultFlagsForJob_(employee.jobType);
   const override = parseFlags_(employee.roleFlagsJson);
   const merged = Object.assign({}, defaults, override);
-  // masterEdit は jobType='管理者' のみ。roleFlagsJson での上書きは無効化。
-  merged.masterEdit = (employee.jobType === JOB.ADMIN);
+  // masterEdit は管理者・店長のみ。roleFlagsJson での昇格は無効化。
+  merged.masterEdit = (employee.jobType === JOB.ADMIN || employee.jobType === JOB.MANAGER);
   return merged;
+}
+
+function isAdminJob_(employee) {
+  return !!employee && employee.jobType === JOB.ADMIN;
 }
 
 function can_(employee, key) {
   return !!effectiveFlags_(employee)[key];
+}
+
+/**
+ * employee が紐づく全店舗ID（主店舗 + 兼務店舗）を返す。
+ * secondaryStoreIds は JSON 配列文字列で保存。パース失敗時は空配列扱い。
+ */
+function parseStoreIdsField_(jsonStr) {
+  if (!jsonStr) return [];
+  try {
+    const arr = JSON.parse(jsonStr);
+    return Array.isArray(arr) ? arr.map(String) : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function getEmployeeStoreIds_(employee) {
+  if (!employee) return [];
+  const primary = employee.storeId ? [String(employee.storeId)] : [];
+  const secondary = parseStoreIdsField_(employee.secondaryStoreIds);
+  const all = primary.concat(secondary);
+  return Array.from(new Set(all)).filter(Boolean);
+}
+
+function isStoreAssignedToEmployee_(employee, storeId) {
+  return getEmployeeStoreIds_(employee).indexOf(String(storeId)) >= 0;
 }
 
 /* ===========================================================================
@@ -421,7 +493,10 @@ function changePassword(token, oldPassword, newPassword) {
 /** 公開: 管理者によるパスワードリセット */
 function adminResetPassword(token, targetEmployeeId, newPassword) {
   try {
-    const actor = requirePerm_(token, 'masterEdit');
+    const { employee: actor } = requireAuth_(token);
+    if (!isAdminJob_(actor)) {
+      throw { code: 'FORBIDDEN', message: 'パスワードリセットは管理者のみ操作できます' };
+    }
     if (!newPassword || String(newPassword).length < MIN_PW_LENGTH) {
       return err_('INVALID', `新しいパスワードは${MIN_PW_LENGTH}文字以上で設定してください`);
     }
@@ -490,7 +565,7 @@ function requestPasswordReset(employeeId) {
 
     try {
       const url = ScriptApp.getService().getUrl();
-      GmailApp.sendEmail(
+      MailApp.sendEmail(
         found.obj.email,
         '[マイポータル] パスワードリセットのお知らせ',
         `${found.obj.fullName} 様\n\n` +
@@ -663,12 +738,130 @@ function seedSampleStores() {
   return msg;
 }
 
+/**
+ * エディタから手動実行: サブマネージャー/店長/部長/室長 計13名を一括追加。
+ *
+ * 使い方:
+ *   1) 店舗マスタ(Stores)に下記の店舗名が登録済みであること
+ *      松島店, 金光店, 中島店, 水島店, AM倉敷店, AM四條畷店,
+ *      AM岡山店, ボートレース児島店, 堀南店, 富井工場, めん工房, 経営企画室
+ *   2) GAS エディタで seedNewEmployees('E001') のように管理者の employeeId を渡して実行
+ *   3) 既にメールが登録済みの行はスキップされる
+ *   4) 13通の初回ログインメールが各人へ送られる
+ */
+function seedNewEmployees(actorEmployeeId) {
+  // GASエディタの「実行」ボタンは引数を渡せないので、未指定の場合は
+  // 社員マスタから最初のアクティブな管理者を自動検出する。
+  if (!actorEmployeeId) {
+    const admins = readAll_(SHEET.EMPLOYEES).filter(e =>
+      e.jobType === JOB.ADMIN && e.active !== false);
+    if (admins.length === 0) {
+      throw new Error('社員マスタに管理者(jobType=管理者)が存在しません。先に createInitialAdmin(...) などで管理者を作成してください');
+    }
+    actorEmployeeId = admins[0].employeeId;
+    console.log('actorEmployeeId が未指定のため、自動選択しました: ' + actorEmployeeId);
+  }
+  const actorFound = findRow_(SHEET.EMPLOYEES, o => String(o.employeeId) === String(actorEmployeeId));
+  if (!actorFound) throw new Error('actor employeeId が社員マスタに見つかりません: ' + actorEmployeeId);
+
+  ensureColumns_(SHEET.EMPLOYEES);
+
+  const stores = readAll_(SHEET.STORES);
+  const nameToId = {};
+  stores.forEach(s => { nameToId[String(s.storeName)] = String(s.storeId); });
+
+  function ids(names) {
+    return names.map(n => {
+      const id = nameToId[n];
+      if (!id) throw new Error('店舗が未登録: ' + n + '（先に Stores シートに追加してください）');
+      return id;
+    });
+  }
+
+  const NEW = [
+    // サブマネージャー（権限は店長扱い）
+    { positionLabel: 'サブマネージャー', fullName: '大原 健一',      email: 'k.ohara@marubu.com',     stores: ['松島店', '金光店'] },
+    { positionLabel: 'サブマネージャー', fullName: '栗坂 つばさ',    email: 't.kurisaka@marubu.com',  stores: ['中島店', '水島店'] },
+    { positionLabel: 'サブマネージャー', fullName: '佐々木 大輔',    email: 'd.sasaki@marubu.com',    stores: ['AM倉敷店', 'AM四條畷店'] },
+    // 店長
+    { positionLabel: '店長',           fullName: '坂本 達也',      email: 't.sakamoto@marubu.com',  stores: ['堀南店'] },
+    { positionLabel: '店長',           fullName: '永尾 龍徳',      email: 't.nagao@marubu.com',     stores: ['水島店'] },
+    { positionLabel: '店長',           fullName: '大下 愛',        email: 'm.shimizu@marubu.com',   stores: ['松島店'] },
+    { positionLabel: '店長',           fullName: '延原 敬高',      email: 'n.nobuhara@marubu.com',  stores: ['AM岡山店'] },
+    { positionLabel: '店長',           fullName: '徳永 真代',      email: 'm.tokunaga@marubu.com',  stores: ['ボートレース児島店'] },
+    { positionLabel: '店長',           fullName: '田村 晴',        email: 's.tamura@marubu.com',    stores: ['中島店'] },
+    { positionLabel: '店長',           fullName: '辻本 一輝',      email: 'k.tsujimoto@marubu.com', stores: ['AM四條畷店'] },
+    // 部長 / 室長（権限は管理者扱い）
+    { positionLabel: '部長',           fullName: '西中 辰哉',      email: 't.nishinaka@marubu.com', stores: ['富井工場'] },
+    { positionLabel: '部長',           fullName: '杉本 哲也',      email: 't.sugimoto@marubu.com',  stores: ['めん工房'] },
+    { positionLabel: '室長',           fullName: '宮田 淳',        email: 'j.miyata@marubu.com',    stores: ['経営企画室'] }
+  ];
+
+  const existing = readAll_(SHEET.EMPLOYEES);
+  const existingEmails = existing.map(e => String(e.email || '').toLowerCase());
+
+  const results = [];
+  NEW.forEach(person => {
+    const emailLower = person.email.toLowerCase();
+    if (existingEmails.indexOf(emailLower) >= 0) {
+      results.push(`SKIP  ${person.fullName} <${person.email}>（既存）`);
+      return;
+    }
+    try {
+      const storeIds = ids(person.stores);
+      const primary = storeIds[0];
+      const secondary = storeIds.slice(1);
+      const newId = generateNextEmployeeId_();
+      const tempPw = generateTempPassword_();
+      const salt = generateSalt_();
+      const jobType = POSITION_TO_JOB[person.positionLabel] || JOB.STAFF;
+      appendObj_(SHEET.EMPLOYEES, {
+        employeeId: newId,
+        passwordHash: hashPassword_(tempPw, salt),
+        salt: salt,
+        fullName: person.fullName,
+        birthDate: '',
+        storeId: primary,
+        jobType: jobType,
+        roleFlagsJson: '',
+        email: person.email,
+        active: true,
+        hireDate: new Date(),
+        leaveDate: '',
+        pwResetRequired: true,
+        tempPassword: '',
+        updatedAt: new Date(),
+        positionLabel: person.positionLabel,
+        secondaryStoreIds: secondary.length ? JSON.stringify(secondary) : ''
+      });
+      existingEmails.push(emailLower);
+      audit_(actorFound.obj.employeeId, 'EMP_CREATE', newId, 'seedNewEmployees ' + person.positionLabel);
+
+      try {
+        sendWelcomeEmail_(person.fullName, person.email, newId, tempPw);
+        results.push(`OK    ${newId} ${person.fullName} <${person.email}> ← ${person.positionLabel}`);
+      } catch (mailErr) {
+        audit_(actorFound.obj.employeeId, 'EMP_CREATE_MAIL_FAIL', newId, String(mailErr));
+        results.push(`MAIL? ${newId} ${person.fullName} ← 登録できましたがメール送信失敗: ${mailErr}`);
+      }
+    } catch (e) {
+      results.push(`FAIL  ${person.fullName} <${person.email}>: ${e}`);
+    }
+  });
+
+  const msg = results.join('\n');
+  console.log(msg);
+  return msg;
+}
+
 function buildProfile_(emp) {
   return {
     employeeId: emp.employeeId,
     fullName: emp.fullName,
     birthDate: toIsoDate_(emp.birthDate),
     storeId: emp.storeId,
+    secondaryStoreIds: parseStoreIdsField_(emp.secondaryStoreIds),
+    positionLabel: emp.positionLabel || '',
     jobType: emp.jobType,
     email: emp.email,
     pwResetRequired: !!emp.pwResetRequired,
@@ -787,7 +980,7 @@ function listHelpRequests(token) {
           description: r.description,
           createdAt: toIsoDateTime_(r.createdAt),
           ownByMe: String(r.postedBy) === String(employee.employeeId),
-          sameStore: String(r.storeId) === String(employee.storeId),
+          sameStore: isStoreAssignedToEmployee_(employee, r.storeId),
           appliedByMe: !!(myAppByReq[r.requestId] && (myAppByReq[r.requestId].status === 'applied' || myAppByReq[r.requestId].status === 'accepted')),
           myApplicationId: myAppByReq[r.requestId] ? myAppByReq[r.requestId].applicationId : null,
           myApplicationStatus: myAppByReq[r.requestId] ? myAppByReq[r.requestId].status : null,
@@ -820,7 +1013,8 @@ function createHelpRequest(token, payload) {
     const storeRow = findRow_(SHEET.STORES, o => String(o.storeId) === String(payload.storeId));
     if (!storeRow) return err_('NOT_FOUND', '指定された店舗が見つかりません');
 
-    // 店長は自店舗のみ投稿可。管理者は全店舗OK。
+    // masterEdit を持たない投稿者は自店舗のみ投稿可（通常は店長以上のみ helpPost を持つ）。
+    // 管理者・店長は masterEdit を持つので全店舗の募集を投稿できる。
     if (!can_(employee, 'masterEdit')) {
       if (String(payload.storeId) !== String(employee.storeId)) {
         return err_('FORBIDDEN', '自店舗以外の募集は投稿できません');
@@ -878,7 +1072,7 @@ function applyHelpRequest(token, requestId) {
     const reqRow = findRow_(SHEET.HELP_REQUESTS, o => String(o.requestId) === String(requestId));
     if (!reqRow) return err_('NOT_FOUND', '募集が見つかりません');
     if (reqRow.obj.status !== 'open') return err_('INVALID', 'この募集は既に締切られています');
-    if (can_(employee, 'masterEdit')) {
+    if (isAdminJob_(employee)) {
       return err_('INVALID', '管理者は自分でシフト希望を出すことはできません');
     }
     const existing = readAll_(SHEET.HELP_APPLICATIONS).find(a =>
@@ -1059,10 +1253,20 @@ function listNotices(token) {
     const myReadSet = {};
     reads.forEach(r => { if (String(r.employeeId) === String(employee.employeeId)) myReadSet[r.noticeId] = true; });
 
+    // リアクション集計（1回読みで全件分まとめる）
+    const allReactions = readAll_(SHEET.NOTICE_REACTIONS);
+    const reactionByNotice = {};
+    allReactions.forEach(r => {
+      const key = String(r.noticeId);
+      (reactionByNotice[key] = reactionByNotice[key] || []).push(r);
+    });
+
+    const myStoreIds = getEmployeeStoreIds_(employee);
     const list = notices
       .filter(n => {
         if (n.scope === 'all') return true;
-        return String(n.scope) === String(employee.storeId);
+        // 主店舗・兼務店舗のどちらかに一致すれば閲覧可
+        return myStoreIds.indexOf(String(n.scope)) >= 0;
       })
       .map(n => ({
         noticeId: n.noticeId,
@@ -1074,7 +1278,8 @@ function listNotices(token) {
         postedByName: empMap[n.postedBy] || n.postedBy,
         createdAt: toIsoDateTime_(n.createdAt),
         pinned: !!n.pinned,
-        read: !!myReadSet[n.noticeId]
+        read: !!myReadSet[n.noticeId],
+        reactions: summarizeReactions_(reactionByNotice[String(n.noticeId)] || [], employee.employeeId, empMap)
       }))
       .sort((a, b) => {
         if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
@@ -1094,7 +1299,7 @@ function getNotice(token, noticeId) {
     const found = findRow_(SHEET.NOTICES, o => String(o.noticeId) === String(noticeId));
     if (!found) return err_('NOT_FOUND', 'お知らせが見つかりません');
     const n = found.obj;
-    if (n.scope !== 'all' && String(n.scope) !== String(employee.storeId)) {
+    if (n.scope !== 'all' && !isStoreAssignedToEmployee_(employee, n.scope)) {
       return err_('FORBIDDEN', '閲覧権限がありません');
     }
     const employees = readAll_(SHEET.EMPLOYEES);
@@ -1125,11 +1330,14 @@ function getNotice(token, noticeId) {
     catch (_) { attachments = []; }
 
     const canManage = String(n.postedBy) === String(employee.employeeId) || can_(employee, 'masterEdit');
+    const stores = readAll_(SHEET.STORES);
+    const storeMap = {}; stores.forEach(s => storeMap[s.storeId] = s.storeName);
     return ok_({
       noticeId: n.noticeId,
       title: n.title,
       body: n.body,
       scope: n.scope,
+      scopeLabel: n.scope === 'all' ? '全社' : (storeMap[n.scope] || n.scope),
       postedBy: n.postedBy,
       postedByName: empMap[n.postedBy] || n.postedBy,
       createdAt: toIsoDateTime_(n.createdAt),
@@ -1137,6 +1345,7 @@ function getNotice(token, noticeId) {
       pinned: !!n.pinned,
       attachments: attachments,
       comments: comments,
+      reactions: buildReactionsForNotice_(noticeId, employee.employeeId, empMap),
       canEdit: canManage,
       canDelete: canManage
     });
@@ -1192,11 +1401,12 @@ function createNotice(token, payload) {
 function validateNoticeScope_(employee, scope) {
   if (scope === 'all') return null;
   if (can_(employee, 'masterEdit')) return null;
-  if (!String(employee.storeId)) {
+  const myStores = getEmployeeStoreIds_(employee);
+  if (myStores.length === 0) {
     return '所属店舗が設定されていないため「自店舗のみ」公開はできません';
   }
-  if (String(scope) !== String(employee.storeId)) {
-    return '他店舗を公開範囲に指定することはできません';
+  if (myStores.indexOf(String(scope)) < 0) {
+    return '自分が所属する店舗以外を公開範囲に指定することはできません';
   }
   return null;
 }
@@ -1341,9 +1551,10 @@ function deleteNotice(token, noticeId) {
       });
     } catch (_) {}
 
-    // 関連コメント・既読をカスケード削除
+    // 関連コメント・既読・リアクションをカスケード削除
     deleteRowsWhere_(SHEET.NOTICE_COMMENTS, o => String(o.noticeId) === String(noticeId));
     deleteRowsWhere_(SHEET.NOTICE_READS, o => String(o.noticeId) === String(noticeId));
+    deleteRowsWhere_(SHEET.NOTICE_REACTIONS, o => String(o.noticeId) === String(noticeId));
 
     // 本体削除
     const sh = getSheet_(SHEET.NOTICES);
@@ -1364,7 +1575,7 @@ function addComment(token, noticeId, body) {
     if (!body || !String(body).trim()) return err_('INVALID', 'コメント本文は必須です');
     const noticeRow = findRow_(SHEET.NOTICES, o => String(o.noticeId) === String(noticeId));
     if (!noticeRow) return err_('NOT_FOUND', 'お知らせが見つかりません');
-    if (noticeRow.obj.scope !== 'all' && String(noticeRow.obj.scope) !== String(employee.storeId)) {
+    if (noticeRow.obj.scope !== 'all' && !isStoreAssignedToEmployee_(employee, noticeRow.obj.scope)) {
       return err_('FORBIDDEN', '閲覧権限がありません');
     }
     const row = {
@@ -1434,6 +1645,86 @@ function getReadStatus(token, noticeId) {
   }
 }
 
+/* ---------------------------------------------------------------------------
+ *  8.1 お知らせリアクション（確認スタンプ）
+ * --------------------------------------------------------------------------- */
+
+/** 渡された rows（noticeId が一致する Reaction 行）を emoji 別に集計 */
+function summarizeReactions_(rows, viewerId, empMap) {
+  return NOTICE_REACTION_EMOJIS.map(emoji => {
+    const matched = rows
+      .filter(r => String(r.emoji) === String(emoji))
+      .sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1));
+    return {
+      emoji: emoji,
+      count: matched.length,
+      mine: matched.some(r => String(r.employeeId) === String(viewerId)),
+      users: matched.map(r => ({
+        employeeId: r.employeeId,
+        fullName: (empMap && empMap[r.employeeId]) || r.employeeId
+      }))
+    };
+  });
+}
+
+/** noticeId 単位での集計（呼び出し側で1件ずつ取得したいケース用） */
+function buildReactionsForNotice_(noticeId, viewerId, empMap) {
+  const rows = readAll_(SHEET.NOTICE_REACTIONS)
+    .filter(r => String(r.noticeId) === String(noticeId));
+  return summarizeReactions_(rows, viewerId, empMap);
+}
+
+/** 公開: お知らせへリアクションをトグル（押下/取消） */
+function toggleNoticeReaction(token, noticeId, emoji) {
+  const lock = LockService.getScriptLock();
+  try {
+    if (!lock.tryLock(10000)) return err_('BUSY', '処理中です。しばらくお待ちください');
+    const { employee } = requireAuth_(token);
+    if (NOTICE_REACTION_EMOJIS.indexOf(emoji) < 0) {
+      return err_('INVALID', '無効なリアクションです');
+    }
+    const notice = findRow_(SHEET.NOTICES, o => String(o.noticeId) === String(noticeId));
+    if (!notice) return err_('NOT_FOUND', 'お知らせが見つかりません');
+    if (notice.obj.scope !== 'all' && !isStoreAssignedToEmployee_(employee, notice.obj.scope)) {
+      return err_('FORBIDDEN', '閲覧権限がありません');
+    }
+
+    const existing = findRow_(SHEET.NOTICE_REACTIONS, o =>
+      String(o.noticeId) === String(noticeId) &&
+      String(o.employeeId) === String(employee.employeeId) &&
+      String(o.emoji) === String(emoji));
+
+    let action;
+    if (existing) {
+      getSheet_(SHEET.NOTICE_REACTIONS).deleteRow(existing.rowIndex);
+      action = 'removed';
+    } else {
+      appendObj_(SHEET.NOTICE_REACTIONS, {
+        reactionId: uuid_(),
+        noticeId: noticeId,
+        employeeId: employee.employeeId,
+        emoji: emoji,
+        createdAt: new Date()
+      });
+      action = 'added';
+    }
+    audit_(employee.employeeId, 'NOTICE_REACT', noticeId, `${action} ${emoji}`);
+
+    const employees = readAll_(SHEET.EMPLOYEES);
+    const empMap = {}; employees.forEach(e => empMap[e.employeeId] = e.fullName);
+    return ok_({
+      reactions: buildReactionsForNotice_(noticeId, employee.employeeId, empMap),
+      action: action
+    });
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  } finally {
+    try { lock.releaseLock(); } catch (_) {}
+  }
+}
+
 /* ===========================================================================
  *  9. マスタ（管理者向け）
  * =========================================================================== */
@@ -1441,11 +1732,14 @@ function getReadStatus(token, noticeId) {
 function listEmployees(token) {
   try {
     requirePerm_(token, 'masterEdit');
+    ensureColumns_(SHEET.EMPLOYEES);
     const employees = readAll_(SHEET.EMPLOYEES).map(e => ({
       employeeId: e.employeeId,
       fullName: e.fullName,
       birthDate: toIsoDate_(e.birthDate),
       storeId: e.storeId,
+      secondaryStoreIds: parseStoreIdsField_(e.secondaryStoreIds),
+      positionLabel: e.positionLabel || '',
       jobType: e.jobType,
       email: e.email,
       active: !!e.active,
@@ -1512,6 +1806,259 @@ function upsertEmployee(token, emp) {
     if (e && e.code) return err_(e.code, e.message);
     console.error(e);
     return err_('INTERNAL', String(e));
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ *  9.1 社員 新規追加 + 初回ログインメール
+ * --------------------------------------------------------------------------- */
+
+/** Eから始まる連番で次の社員IDを生成（E001, E002, ...） */
+function generateNextEmployeeId_() {
+  const employees = readAll_(SHEET.EMPLOYEES);
+  let max = 0;
+  employees.forEach(e => {
+    const m = String(e.employeeId || '').match(/^E(\d+)$/);
+    if (m) {
+      const n = parseInt(m[1], 10);
+      if (!isNaN(n) && n > max) max = n;
+    }
+  });
+  return 'E' + String(max + 1).padStart(3, '0');
+}
+
+/**
+ * 初回ログイン案内メールを送信。失敗時は throw
+ * Gmail送信スコープ(承認が重い)を避けるため、軽量な MailApp.sendEmail を使用。
+ * MailApp は script.send_mail スコープだけで動き、Workspace 環境なら 1500通/日。
+ */
+function sendWelcomeEmail_(fullName, email, employeeId, tempPw) {
+  const url = ScriptApp.getService().getUrl();
+  const subject = '[社内マイポータル] アカウント発行のお知らせ';
+  const body =
+    `${fullName} 様\n\n` +
+    `社内マイポータルのアカウントを発行しました。\n` +
+    `下記の情報でログインしてください。\n\n` +
+    `■社員ID: ${employeeId}\n` +
+    `■初期パスワード: ${tempPw}\n\n` +
+    `■ログインURL\n${url}\n\n` +
+    `※初回ログイン直後にパスワード変更画面が表示されます。\n` +
+    `　新しいパスワード（8文字以上）を設定してください。\n` +
+    `※心当たりのないメールの場合は、お手数ですが管理者までお知らせください。\n` +
+    `※このメールは自動送信です。返信されてもお答えできません。\n`;
+  MailApp.sendEmail(email, subject, body);
+}
+
+/**
+ * 公開: 管理者による社員新規追加。
+ * 役職(positionLabel) から jobType を逆引き、社員IDを自動採番、
+ * 初期パスワードをランダム生成して登録メールを送信する。
+ *
+ * payload:
+ *   fullName            必須
+ *   email               必須（重複不可）
+ *   positionLabel       必須（POSITION_LABELS のいずれか）
+ *   primaryStoreId      任意（Stores に存在する storeId）
+ *   secondaryStoreIds[] 任意（兼務店舗の storeId 配列）
+ *   birthDate / hireDate 任意
+ */
+function createEmployeeWithEmail(token, payload) {
+  const lock = LockService.getScriptLock();
+  try {
+    if (!lock.tryLock(10000)) return err_('BUSY', '処理中です。しばらくお待ちください');
+    const { employee: actor } = requireAuth_(token);
+    if (!isAdminJob_(actor)) {
+      return err_('FORBIDDEN', '社員の新規追加は管理者のみ操作できます');
+    }
+    if (!payload) return err_('INVALID', 'payload がありません');
+    const fullName = String(payload.fullName || '').trim();
+    const email = String(payload.email || '').trim();
+    const positionLabel = String(payload.positionLabel || '').trim();
+    if (!fullName) return err_('INVALID', '氏名を入力してください');
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return err_('INVALID', '有効なメールアドレスを入力してください');
+    }
+    if (!positionLabel || POSITION_LABELS.indexOf(positionLabel) < 0) {
+      return err_('INVALID', '役職を選択してください');
+    }
+
+    ensureColumns_(SHEET.EMPLOYEES);
+
+    const employees = readAll_(SHEET.EMPLOYEES);
+    const emailLower = email.toLowerCase();
+    if (employees.some(e => String(e.email || '').toLowerCase() === emailLower)) {
+      return err_('CONFLICT', 'このメールアドレスは既に登録されています');
+    }
+
+    const stores = readAll_(SHEET.STORES);
+    const storeIds = stores.map(s => String(s.storeId));
+    const primary = payload.primaryStoreId ? String(payload.primaryStoreId) : '';
+    if (primary && storeIds.indexOf(primary) < 0) {
+      return err_('INVALID', '指定の主店舗が店舗マスタにありません');
+    }
+    const secondaryRaw = Array.isArray(payload.secondaryStoreIds) ? payload.secondaryStoreIds : [];
+    const secondary = Array.from(new Set(
+      secondaryRaw.map(String).filter(s => s && s !== primary)
+    ));
+    for (let i = 0; i < secondary.length; i++) {
+      if (storeIds.indexOf(secondary[i]) < 0) {
+        return err_('INVALID', `兼務店舗 ${secondary[i]} が店舗マスタにありません`);
+      }
+    }
+
+    const jobType = POSITION_TO_JOB[positionLabel] || JOB.STAFF;
+    const newId = generateNextEmployeeId_();
+    const tempPw = generateTempPassword_();
+    const salt = generateSalt_();
+
+    appendObj_(SHEET.EMPLOYEES, {
+      employeeId: newId,
+      passwordHash: hashPassword_(tempPw, salt),
+      salt: salt,
+      fullName: fullName,
+      birthDate: payload.birthDate ? new Date(payload.birthDate) : '',
+      storeId: primary,
+      jobType: jobType,
+      roleFlagsJson: '',
+      email: email,
+      active: true,
+      hireDate: payload.hireDate ? new Date(payload.hireDate) : new Date(),
+      leaveDate: '',
+      pwResetRequired: true,
+      tempPassword: '',
+      updatedAt: new Date(),
+      positionLabel: positionLabel,
+      secondaryStoreIds: secondary.length ? JSON.stringify(secondary) : ''
+    });
+    audit_(actor.employeeId, 'EMP_CREATE', newId,
+      `${positionLabel}/${jobType} email=${email} stores=${[primary].concat(secondary).join('|')}`);
+
+    let mailOk = true;
+    let mailErrMsg = '';
+    try {
+      sendWelcomeEmail_(fullName, email, newId, tempPw);
+    } catch (mailErr) {
+      mailOk = false;
+      mailErrMsg = String(mailErr);
+      console.error('mail send failed', mailErr);
+      audit_(actor.employeeId, 'EMP_CREATE_MAIL_FAIL', newId, mailErrMsg);
+    }
+
+    return ok_({
+      employeeId: newId,
+      mailSent: mailOk,
+      mailError: mailOk ? '' : mailErrMsg
+    });
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  } finally {
+    try { lock.releaseLock(); } catch (_) {}
+  }
+}
+
+/**
+ * エディタから手動実行: pwResetRequired=true のアクティブ社員 全員に
+ * 新しい初期パスワードを発行し、初回ログイン案内メールを送り直す。
+ *
+ * 使い方:
+ *   1) GASエディタで「関数選択 → resendAllPendingWelcomes」→ 実行
+ *   2) actorEmployeeId 省略時は社員マスタから管理者を自動検出
+ *
+ * 想定用途: seedNewEmployees 実行中にメール送信が失敗して、
+ *           社員レコードはあるけれど本人にPWが届いていない場合の救済。
+ */
+function resendAllPendingWelcomes(actorEmployeeId) {
+  if (!actorEmployeeId) {
+    const admins = readAll_(SHEET.EMPLOYEES).filter(e =>
+      e.jobType === JOB.ADMIN && e.active !== false);
+    if (admins.length === 0) {
+      throw new Error('社員マスタに管理者が存在しません');
+    }
+    actorEmployeeId = admins[0].employeeId;
+    console.log('actorEmployeeId が未指定のため、自動選択しました: ' + actorEmployeeId);
+  }
+  const actorFound = findRow_(SHEET.EMPLOYEES, o => String(o.employeeId) === String(actorEmployeeId));
+  if (!actorFound) throw new Error('actor employeeId が見つかりません: ' + actorEmployeeId);
+
+  const sh = getSheet_(SHEET.EMPLOYEES);
+  const values = sh.getDataRange().getValues();
+  if (values.length < 2) return '社員マスタが空です';
+  const headers = values[0];
+
+  const results = [];
+  for (let i = 1; i < values.length; i++) {
+    const obj = rowToObj_(headers, values[i]);
+    if (obj.active === false) continue;
+    if (!obj.pwResetRequired) continue;
+    if (!obj.email) {
+      results.push(`SKIP ${obj.employeeId} ${obj.fullName}: メール未登録`);
+      continue;
+    }
+    const tempPw = generateTempPassword_();
+    const salt = generateSalt_();
+    updateRow_(SHEET.EMPLOYEES, i + 1, Object.assign({}, obj, {
+      passwordHash: hashPassword_(tempPw, salt),
+      salt: salt,
+      pwResetRequired: true,
+      updatedAt: new Date()
+    }));
+    try {
+      sendWelcomeEmail_(obj.fullName, obj.email, obj.employeeId, tempPw);
+      audit_(actorFound.obj.employeeId, 'EMP_RESEND_MAIL', obj.employeeId, 'batch');
+      results.push(`OK   ${obj.employeeId} ${obj.fullName} <${obj.email}>`);
+    } catch (mailErr) {
+      audit_(actorFound.obj.employeeId, 'EMP_RESEND_MAIL_FAIL', obj.employeeId, String(mailErr));
+      results.push(`FAIL ${obj.employeeId} ${obj.fullName} : ${mailErr}`);
+    }
+  }
+
+  const msg = results.length === 0
+    ? 'pwResetRequired=true の社員はいませんでした'
+    : results.join('\n');
+  console.log(msg);
+  return msg;
+}
+
+/** 公開: 管理者が特定の社員に初回ログインメールを再送信する */
+function resendWelcomeEmail(token, targetEmployeeId) {
+  const lock = LockService.getScriptLock();
+  try {
+    if (!lock.tryLock(10000)) return err_('BUSY', '処理中です');
+    const { employee: actor } = requireAuth_(token);
+    if (!isAdminJob_(actor)) {
+      return err_('FORBIDDEN', 'パスワード再発行は管理者のみ操作できます');
+    }
+    const found = findRow_(SHEET.EMPLOYEES, o => String(o.employeeId) === String(targetEmployeeId));
+    if (!found) return err_('NOT_FOUND', '対象社員が見つかりません');
+    if (!found.obj.email) return err_('INVALID', '対象社員にメールアドレスが登録されていません');
+
+    const tempPw = generateTempPassword_();
+    const salt = generateSalt_();
+    updateRow_(SHEET.EMPLOYEES, found.rowIndex, Object.assign({}, found.obj, {
+      passwordHash: hashPassword_(tempPw, salt),
+      salt: salt,
+      pwResetRequired: true,
+      updatedAt: new Date()
+    }));
+
+    try {
+      sendWelcomeEmail_(found.obj.fullName, found.obj.email, found.obj.employeeId, tempPw);
+    } catch (mailErr) {
+      console.error('resend mail failed', mailErr);
+      audit_(actor.employeeId, 'EMP_RESEND_MAIL_FAIL', targetEmployeeId, String(mailErr));
+      return err_('INTERNAL', 'パスワードはリセットしましたが、メール送信に失敗しました');
+    }
+
+    audit_(actor.employeeId, 'EMP_RESEND_MAIL', targetEmployeeId, '');
+    return ok_();
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  } finally {
+    try { lock.releaseLock(); } catch (_) {}
   }
 }
 

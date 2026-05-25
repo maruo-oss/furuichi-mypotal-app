@@ -62,6 +62,7 @@
           <li><button class="nav-btn" data-view="help"><span>📅</span> ヘルプ募集</button></li>
           <li><button class="nav-btn" data-view="notice"><span>📢</span> お知らせ</button></li>
           <li><button class="nav-btn" data-view="docs"><span>📋</span> 提出書類</button></li>
+          <li><button class="nav-btn hidden" data-view="employees" id="navEmployees"><span>👥</span> 社員管理</button></li>
         </ul>
       </nav>
 
@@ -126,6 +127,10 @@
           <div class="view-header">
             <h2>📅 ヘルプ募集カレンダー</h2>
             <div class="header-actions">
+              <a class="ghost btn-link" id="helpCalendarLink"
+                 href="https://calendar.google.com/" target="_blank" rel="noopener">
+                📆 Googleカレンダー
+              </a>
               <button class="ghost" id="helpReloadBtn">🔄 更新</button>
               <button class="primary hidden" id="helpNewBtn">＋ 新規募集</button>
             </div>
@@ -220,9 +225,66 @@
           <div id="docMatrixArea"></div>
         </div>
 
+        <!-- ⑥ 社員管理（管理者のみ） -->
+        <div id="view-employees" class="view">
+          <div class="view-header">
+            <h2>👥 社員管理</h2>
+            <div class="header-actions">
+              <button class="ghost" id="empReloadBtn">🔄 更新</button>
+              <button class="primary" id="empNewBtn">＋ 新規追加</button>
+            </div>
+          </div>
+          <div class="card">
+            <div class="emp-toolbar">
+              <input type="text" id="empSearch" placeholder="氏名・社員ID・メールで検索" autocomplete="off">
+              <select id="empPositionFilter">
+                <option value="">役職: すべて</option>
+              </select>
+            </div>
+            <div id="empListArea"><div class="muted">読み込み中...</div></div>
+          </div>
+        </div>
+
       </main>
     </div>
   </section>
+
+  <!-- ===== モーダル: 社員 新規追加 ===== -->
+  <div id="empModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-body wide">
+      <button class="close-x" id="empClose" aria-label="閉じる">×</button>
+      <h3>社員を新規追加</h3>
+      <p class="muted small">
+        登録すると、入力したメールアドレスへ <strong>社員IDと初期パスワード</strong> を自動送信します。<br>
+        本人は初回ログイン直後にパスワード変更を求められます。
+      </p>
+
+      <label>氏名 <input type="text" id="empName" placeholder="例: 山田 太郎"></label>
+      <label>メールアドレス <input type="email" id="empEmail" placeholder="例: t.yamada@marubu.com"></label>
+
+      <label>役職
+        <select id="empPosition">
+          <option value="">選択してください</option>
+        </select>
+      </label>
+      <div class="muted small" id="empRoleHint">※ 部長・室長は管理者権限、サブマネージャーは店長権限になります</div>
+
+      <label>主店舗（拠点）
+        <select id="empPrimaryStore">
+          <option value="">（未設定）</option>
+        </select>
+      </label>
+
+      <div class="form-label">兼務店舗（複数選択可・主店舗以外をチェック）</div>
+      <div id="empSecondaryStores" class="store-checks"></div>
+
+      <div class="row-gap">
+        <button class="primary" id="empSubmit">登録 + 初回ログインメール送信</button>
+        <button class="ghost" id="empCancel">キャンセル</button>
+      </div>
+      <div class="error-text" id="empError"></div>
+    </div>
+  </div>
 
   <!-- ===== モーダル: パスワード変更 ===== -->
   <div id="pwModal" class="modal hidden" role="dialog" aria-modal="true">
