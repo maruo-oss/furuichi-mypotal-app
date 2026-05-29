@@ -913,6 +913,65 @@ function getMyProfile(token) {
   }
 }
 
+/**
+ * 本人が自分の基本情報（氏名・生年月日・メール・入社日）を変更する。
+ * ログインしていれば誰でも自分の情報を編集できる。
+ * 役職(jobType)・所属店舗・権限・パスワードは変更できない（権限の自己昇格を防止）。
+ */
+function updateMyProfile(token, payload) {
+  const lock = LockService.getScriptLock();
+  try {
+    if (!lock.tryLock(10000)) return err_('BUSY', '処理中です。しばらくお待ちください');
+    const { employee } = requireAuth_(token);
+    if (!payload) return err_('INVALID', 'payload がありません');
+
+    const fullName = String(payload.fullName || '').trim();
+    const email = String(payload.email || '').trim();
+    if (!fullName) return err_('INVALID', '氏名を入力してください');
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return err_('INVALID', '有効なメールアドレスを入力してください');
+    }
+
+    ensureColumns_(SHEET.EMPLOYEES);
+    const myId = String(employee.employeeId);
+    const existing = findRow_(SHEET.EMPLOYEES, o => String(o.employeeId) === myId);
+    if (!existing) return err_('NOT_FOUND', '対象の社員が見つかりません');
+
+    const employees = readAll_(SHEET.EMPLOYEES);
+    const emailLower = email.toLowerCase();
+    if (employees.some(e => String(e.employeeId) !== myId
+        && String(e.email || '').toLowerCase() === emailLower)) {
+      return err_('CONFLICT', 'このメールアドレスは既に他の社員に登録されています');
+    }
+
+    // 変更可能なのは個人情報のみ。役職・店舗・権限・パスワードは保持。
+    const merged = Object.assign({}, existing.obj, {
+      fullName: fullName,
+      email: email,
+      birthDate: payload.birthDate ? new Date(payload.birthDate) : '',
+      hireDate: payload.hireDate ? new Date(payload.hireDate) : existing.obj.hireDate,
+      updatedAt: new Date()
+    });
+
+    updateRow_(SHEET.EMPLOYEES, existing.rowIndex, merged);
+    audit_(myId, 'PROFILE_SELF_UPDATE', myId, `email=${email}`);
+
+    return ok_({
+      employeeId: merged.employeeId,
+      fullName: merged.fullName,
+      birthDate: toIsoDate_(merged.birthDate),
+      email: merged.email,
+      hireDate: toIsoDate_(merged.hireDate)
+    });
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  } finally {
+    try { lock.releaseLock(); } catch (_) {}
+  }
+}
+
 /* ===========================================================================
  *  6. ② 要望フォーム（匿名 Googleフォーム URL）
  * =========================================================================== */
@@ -1949,6 +2008,94 @@ function createEmployeeWithEmail(token, payload) {
       mailSent: mailOk,
       mailError: mailOk ? '' : mailErrMsg
     });
+  } catch (e) {
+    if (e && e.code) return err_(e.code, e.message);
+    console.error(e);
+    return err_('INTERNAL', String(e));
+  } finally {
+    try { lock.releaseLock(); } catch (_) {}
+  }
+}
+
+/**
+ * 既存社員の社員マスタ情報（氏名・メール・役職・店舗・在籍状態）を編集する。
+ * 社員管理を閲覧できる masterEdit 権限者が利用できる。
+ * パスワード関連（passwordHash / salt / pwResetRequired）は変更しない。
+ */
+function updateEmployeeProfile(token, payload) {
+  const lock = LockService.getScriptLock();
+  try {
+    if (!lock.tryLock(10000)) return err_('BUSY', '処理中です。しばらくお待ちください');
+    const actor = requirePerm_(token, 'masterEdit');
+    if (!payload || !payload.employeeId) return err_('INVALID', 'employeeId は必須です');
+
+    ensureColumns_(SHEET.EMPLOYEES);
+
+    const targetId = String(payload.employeeId);
+    const existing = findRow_(SHEET.EMPLOYEES, o => String(o.employeeId) === targetId);
+    if (!existing) return err_('NOT_FOUND', '対象の社員が見つかりません');
+
+    const fullName = String(payload.fullName || '').trim();
+    const email = String(payload.email || '').trim();
+    const positionLabel = String(payload.positionLabel || '').trim();
+    if (!fullName) return err_('INVALID', '氏名を入力してください');
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return err_('INVALID', '有効なメールアドレスを入力してください');
+    }
+    if (!positionLabel || POSITION_LABELS.indexOf(positionLabel) < 0) {
+      return err_('INVALID', '役職を選択してください');
+    }
+
+    const jobType = POSITION_TO_JOB[positionLabel] || JOB.STAFF;
+    // 自分自身を管理者以外へ降格すると社員管理画面を失うため締め出し防止
+    if (targetId === String(actor.employeeId) && jobType !== JOB.ADMIN) {
+      return err_('FORBIDDEN', '自分自身の役職を管理者以外に変更することはできません');
+    }
+
+    const employees = readAll_(SHEET.EMPLOYEES);
+    const emailLower = email.toLowerCase();
+    if (employees.some(e => String(e.employeeId) !== targetId
+        && String(e.email || '').toLowerCase() === emailLower)) {
+      return err_('CONFLICT', 'このメールアドレスは既に他の社員に登録されています');
+    }
+
+    const stores = readAll_(SHEET.STORES);
+    const storeIds = stores.map(s => String(s.storeId));
+    const primary = payload.primaryStoreId ? String(payload.primaryStoreId) : '';
+    if (primary && storeIds.indexOf(primary) < 0) {
+      return err_('INVALID', '指定の主店舗が店舗マスタにありません');
+    }
+    const secondaryRaw = Array.isArray(payload.secondaryStoreIds) ? payload.secondaryStoreIds : [];
+    const secondary = Array.from(new Set(
+      secondaryRaw.map(String).filter(s => s && s !== primary)
+    ));
+    for (let i = 0; i < secondary.length; i++) {
+      if (storeIds.indexOf(secondary[i]) < 0) {
+        return err_('INVALID', `兼務店舗 ${secondary[i]} が店舗マスタにありません`);
+      }
+    }
+
+    const active = (payload.active === undefined) ? !!existing.obj.active : (payload.active !== false);
+
+    const merged = Object.assign({}, existing.obj, {
+      fullName: fullName,
+      email: email,
+      storeId: primary,
+      jobType: jobType,
+      positionLabel: positionLabel,
+      secondaryStoreIds: secondary.length ? JSON.stringify(secondary) : '',
+      active: active,
+      updatedAt: new Date()
+    });
+    // パスワード関連は保持（編集ではパスワードを変えない）
+    merged.passwordHash = existing.obj.passwordHash;
+    merged.salt = existing.obj.salt;
+
+    updateRow_(SHEET.EMPLOYEES, existing.rowIndex, merged);
+    audit_(actor.employeeId, 'EMP_UPDATE', targetId,
+      `${positionLabel}/${jobType} email=${email} active=${active} stores=${[primary].concat(secondary).join('|')}`);
+
+    return ok_({ employeeId: targetId });
   } catch (e) {
     if (e && e.code) return err_(e.code, e.message);
     console.error(e);

@@ -242,6 +242,40 @@ async function onPwSubmit() {
   else { $('#pwError').textContent = (r.error && r.error.message) || '変更に失敗しました'; }
 }
 
+/* ---------- 自分の基本情報を編集 ---------- */
+function openMyProfileForm() {
+  const p = App.profile || {};
+  $('#myProfileError').textContent = '';
+  $('#mypName').value = p.fullName || '';
+  $('#mypEmail').value = p.email || '';
+  $('#mypBirthDate').value = p.birthDate || '';
+  $('#mypHireDate').value = p.hireDate || '';
+  $('#myProfileModal').classList.remove('hidden');
+}
+function closeMyProfileForm() { $('#myProfileModal').classList.add('hidden'); }
+
+async function submitMyProfileForm() {
+  const fullName = $('#mypName').value.trim();
+  const email = $('#mypEmail').value.trim();
+  const birthDate = $('#mypBirthDate').value;
+  const hireDate = $('#mypHireDate').value;
+
+  $('#myProfileError').textContent = '';
+  if (!fullName) return ($('#myProfileError').textContent = '氏名を入力してください');
+  if (!email) return ($('#myProfileError').textContent = 'メールアドレスを入力してください');
+
+  $('#myProfileSubmit').disabled = true;
+  try {
+    const r = await api('updateMyProfile', { fullName, email, birthDate, hireDate });
+    if (!r || !r.ok) return;
+    toast('基本情報を更新しました', 'ok');
+    closeMyProfileForm();
+    loadTop();
+  } finally {
+    $('#myProfileSubmit').disabled = false;
+  }
+}
+
 /* =========================================================
  *  ① Top
  * ========================================================= */
@@ -1229,6 +1263,9 @@ const EmpState = {
   loaded: false
 };
 
+// 社員編集モード: null=新規追加 / employeeId=編集
+let editingEmpId = null;
+
 async function loadEmployeesView() {
   if (!isTrueAdmin_()) {
     $('#empListArea').innerHTML = '<div class="muted">この画面は管理者のみ閲覧できます。</div>';
@@ -1306,7 +1343,10 @@ function renderEmployeesTable_() {
         <td>${storeText}</td>
         <td class="email-cell">${esc(e.email || '')}</td>
         <td>${statusBadge}</td>
-        <td><button class="small-btn ghost" data-emp-resend="${esc(e.employeeId)}">メール再送</button></td>
+        <td>
+          <button class="small-btn" data-emp-edit="${esc(e.employeeId)}">編集</button>
+          <button class="small-btn ghost" data-emp-resend="${esc(e.employeeId)}">メール再送</button>
+        </td>
       </tr>`;
   }).join('');
 
@@ -1325,6 +1365,8 @@ function renderEmployeesTable_() {
 
   $all('[data-emp-resend]').forEach(b =>
     b.addEventListener('click', () => onResendWelcome_(b.dataset.empResend)));
+  $all('[data-emp-edit]').forEach(b =>
+    b.addEventListener('click', () => openEmpEditForm(b.dataset.empEdit)));
 }
 
 async function onResendWelcome_(empId) {
@@ -1338,9 +1380,8 @@ async function onResendWelcome_(empId) {
   }
 }
 
-function openEmpForm() {
-  if (!isTrueAdmin_()) { toast('この操作は管理者のみ可能です', 'error'); return; }
-  // 役職 select を埋める
+/** 役職・主店舗 select を最新の店舗マスタで埋める（毎回再構築） */
+function fillEmpFormSelects_() {
   const posSel = $('#empPosition');
   if (posSel.dataset.filled !== '1') {
     POSITION_LABELS.forEach(p => {
@@ -1350,7 +1391,6 @@ function openEmpForm() {
     });
     posSel.dataset.filled = '1';
   }
-  // 主店舗 select
   const priSel = $('#empPrimaryStore');
   priSel.innerHTML = '<option value="">（未設定）</option>';
   EmpState.stores.forEach(s => {
@@ -1358,15 +1398,54 @@ function openEmpForm() {
     o.value = s.storeId; o.textContent = s.storeName;
     priSel.appendChild(o);
   });
-  // 兼務店舗
-  renderSecondaryStoreChecks_();
-  priSel.addEventListener('change', renderSecondaryStoreChecks_);
+  // 主店舗を変えたら兼務店舗チェックを再描画（チェック状態は維持）
+  if (priSel.dataset.bound !== '1') {
+    priSel.addEventListener('change', () => renderSecondaryStoreChecks_());
+    priSel.dataset.bound = '1';
+  }
+}
+
+function openEmpForm() {
+  if (!isTrueAdmin_()) { toast('この操作は管理者のみ可能です', 'error'); return; }
+  editingEmpId = null;
+  fillEmpFormSelects_();
+
+  $('#empModalTitle').textContent = '社員を新規追加';
+  $('#empModalDesc').classList.remove('hidden');
+  $('#empSubmit').textContent = '登録 + 初回ログインメール送信';
+  $('#empActiveRow').classList.add('hidden');
 
   // リセット
   $('#empName').value = '';
   $('#empEmail').value = '';
   $('#empPosition').value = '';
   $('#empPrimaryStore').value = '';
+  $('#empActive').value = '1';
+  renderSecondaryStoreChecks_([]);
+  $('#empError').textContent = '';
+
+  $('#empModal').classList.remove('hidden');
+}
+
+function openEmpEditForm(empId) {
+  if (!isTrueAdmin_()) { toast('この操作は管理者のみ可能です', 'error'); return; }
+  const emp = EmpState.list.find(e => String(e.employeeId) === String(empId));
+  if (!emp) { toast('対象の社員が見つかりません', 'error'); return; }
+  editingEmpId = String(empId);
+  fillEmpFormSelects_();
+
+  $('#empModalTitle').textContent = `社員情報を編集（${emp.employeeId}）`;
+  $('#empModalDesc').classList.add('hidden');
+  $('#empSubmit').textContent = '保存する';
+  $('#empActiveRow').classList.remove('hidden');
+
+  // 既存値をセット
+  $('#empName').value = emp.fullName || '';
+  $('#empEmail').value = emp.email || '';
+  $('#empPosition').value = emp.positionLabel || '';
+  $('#empPrimaryStore').value = emp.storeId || '';
+  $('#empActive').value = emp.active ? '1' : '0';
+  renderSecondaryStoreChecks_((emp.secondaryStoreIds || []).map(String));
   $('#empError').textContent = '';
 
   $('#empModal').classList.remove('hidden');
@@ -1374,10 +1453,16 @@ function openEmpForm() {
 
 function closeEmpForm() { $('#empModal').classList.add('hidden'); }
 
-function renderSecondaryStoreChecks_() {
+/**
+ * 兼務店舗チェックを描画。
+ * @param {string[]} [checkedIds] チェック済みにする店舗ID。
+ *        省略時は現在の DOM のチェック状態を引き継ぐ（主店舗変更時など）。
+ */
+function renderSecondaryStoreChecks_(checkedIds) {
   const primary = $('#empPrimaryStore').value;
   const box = $('#empSecondaryStores');
   if (!box) return;
+  const checked = (checkedIds || readSecondaryStoreIds_()).map(String);
   if (EmpState.stores.length === 0) {
     box.innerHTML = '<div class="muted small">店舗マスタが空です</div>';
     return;
@@ -1386,7 +1471,7 @@ function renderSecondaryStoreChecks_() {
     .filter(s => String(s.storeId) !== String(primary))
     .map(s => `
       <label class="store-check">
-        <input type="checkbox" data-store-id="${esc(s.storeId)}">
+        <input type="checkbox" data-store-id="${esc(s.storeId)}"${checked.indexOf(String(s.storeId)) >= 0 ? ' checked' : ''}>
         <span>${esc(s.storeName)}</span>
       </label>
     `).join('');
@@ -1413,6 +1498,20 @@ async function submitEmpForm() {
 
   $('#empSubmit').disabled = true;
   try {
+    if (editingEmpId) {
+      // 編集モード: 既存社員の社員マスタ情報を更新（パスワード・メール送信なし）
+      const active = $('#empActive').value === '1';
+      const r = await api('updateEmployeeProfile', {
+        employeeId: editingEmpId,
+        fullName, email, positionLabel, primaryStoreId, secondaryStoreIds, active
+      });
+      if (!r || !r.ok) return;
+      toast('社員情報を更新しました', 'ok');
+      closeEmpForm();
+      reloadEmployees();
+      return;
+    }
+    // 新規追加モード
     const r = await api('createEmployeeWithEmail', {
       fullName, email, positionLabel, primaryStoreId, secondaryStoreIds
     });
@@ -1517,6 +1616,12 @@ document.addEventListener('DOMContentLoaded', async () => {
   // ナビ
   $all('.nav-btn').forEach(b => b.addEventListener('click', () => setView(b.dataset.view)));
   bind_('#menuBtn', 'click', () => $('#sidebar') && $('#sidebar').classList.toggle('open'));
+
+  // 基本情報の自己編集モーダル
+  bind_('#openMyProfileEdit', 'click', openMyProfileForm);
+  bind_('#myProfileClose', 'click', closeMyProfileForm);
+  bind_('#myProfileCancel', 'click', closeMyProfileForm);
+  bind_('#myProfileSubmit', 'click', submitMyProfileForm);
 
   // PW モーダル
   bind_('#openPwChange', 'click', () => openPwModal(false));

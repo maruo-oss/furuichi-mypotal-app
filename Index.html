@@ -99,8 +99,11 @@
                 <div class="profile-row"><span class="icon">✉️</span><span class="label">メール</span><span class="value" id="p-email">-</span></div>
                 <div class="profile-row"><span class="icon">📆</span><span class="label">入社日</span><span class="value" id="p-hireDate">-</span></div>
               </div>
-              <p class="muted small">※ 内容の変更は管理者までご依頼ください</p>
-              <button class="ghost" id="openPwChange">🔒 パスワードを変更する</button>
+              <p class="muted small">※ 役職・所属店舗の変更は管理者までご依頼ください</p>
+              <div class="row-gap">
+                <button class="primary" id="openMyProfileEdit">✏️ 基本情報を編集する</button>
+                <button class="ghost" id="openPwChange">🔒 パスワードを変更する</button>
+              </div>
             </div>
           </div>
         </div>
@@ -254,8 +257,8 @@
   <div id="empModal" class="modal hidden" role="dialog" aria-modal="true">
     <div class="modal-body wide">
       <button class="close-x" id="empClose" aria-label="閉じる">×</button>
-      <h3>社員を新規追加</h3>
-      <p class="muted small">
+      <h3 id="empModalTitle">社員を新規追加</h3>
+      <p class="muted small" id="empModalDesc">
         登録すると、入力したメールアドレスへ <strong>社員IDと初期パスワード</strong> を自動送信します。<br>
         本人は初回ログイン直後にパスワード変更を求められます。
       </p>
@@ -279,11 +282,38 @@
       <div class="form-label">兼務店舗（複数選択可・主店舗以外をチェック）</div>
       <div id="empSecondaryStores" class="store-checks"></div>
 
+      <label id="empActiveRow" class="hidden">在籍状態
+        <select id="empActive">
+          <option value="1">有効</option>
+          <option value="0">無効（ログイン不可）</option>
+        </select>
+      </label>
+
       <div class="row-gap">
         <button class="primary" id="empSubmit">登録 + 初回ログインメール送信</button>
         <button class="ghost" id="empCancel">キャンセル</button>
       </div>
       <div class="error-text" id="empError"></div>
+    </div>
+  </div>
+
+  <!-- ===== モーダル: 自分の基本情報を編集 ===== -->
+  <div id="myProfileModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-body">
+      <button class="close-x" id="myProfileClose" aria-label="閉じる">×</button>
+      <h3>基本情報を編集</h3>
+      <p class="muted small">氏名・生年月日・メール・入社日を変更できます。<br>役職や所属店舗の変更は管理者にご依頼ください。</p>
+
+      <label>氏名 <input type="text" id="mypName" placeholder="例: 山田 太郎"></label>
+      <label>メールアドレス <input type="email" id="mypEmail" placeholder="例: t.yamada@marubu.com"></label>
+      <label>生年月日 <input type="date" id="mypBirthDate"></label>
+      <label>入社日 <input type="date" id="mypHireDate"></label>
+
+      <div class="modal-actions">
+        <button class="primary" id="myProfileSubmit">保存する</button>
+        <button class="ghost" id="myProfileCancel">キャンセル</button>
+      </div>
+      <div class="error-text" id="myProfileError"></div>
     </div>
   </div>
 
