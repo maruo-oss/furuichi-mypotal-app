@@ -392,7 +392,7 @@ function login(employeeId, password) {
       return err_('UNAUTHORIZED', 'ID またはパスワードが違います');
     }
     const emp = found.obj;
-    if (!emp.active) {
+    if (emp.active === false) {
       audit_(employeeId, 'LOGIN_FAIL', '', 'inactive');
       return err_('UNAUTHORIZED', '無効なアカウントです');
     }
@@ -444,7 +444,7 @@ function lookupSession_(token) {
   const employeeId = CacheService.getScriptCache().get(SESSION_CACHE_PREFIX + token);
   if (!employeeId) throw { code: 'UNAUTHORIZED', message: 'セッションが切れました。再ログインしてください' };
   const found = findRow_(SHEET.EMPLOYEES, o => String(o.employeeId) === String(employeeId));
-  if (!found || !found.obj.active) throw { code: 'UNAUTHORIZED', message: 'アカウントが無効です' };
+  if (!found || found.obj.active === false) throw { code: 'UNAUTHORIZED', message: 'アカウントが無効です' };
   CacheService.getScriptCache().put(
     SESSION_CACHE_PREFIX + token, String(employeeId), SESSION_TTL_SEC);
   return { employee: found.obj, row: found };
@@ -545,7 +545,7 @@ function requestPasswordReset(employeeId) {
       audit_(idStr, 'PW_RESET_REQ', '', 'not found');
       return err_('NOT_FOUND', '社員IDが見つかりません');
     }
-    if (!found.obj.active) {
+    if (found.obj.active === false) {
       audit_(idStr, 'PW_RESET_REQ', idStr, 'inactive');
       return err_('FORBIDDEN', 'このアカウントは無効化されています。管理者にお問い合わせください');
     }

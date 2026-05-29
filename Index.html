@@ -50,6 +50,7 @@
       <h1 class="brand">🏢 マイポータル</h1>
       <div class="user-area">
         <span id="userBadge"></span>
+        <button class="link-btn" id="helpBtn" aria-label="アプリの使い方">❓ 使い方</button>
         <button class="link-btn" id="logoutBtn">ログアウト</button>
       </div>
     </header>
@@ -299,6 +300,79 @@
         <button class="ghost" id="pwCancel">閉じる</button>
       </div>
       <div class="error-text" id="pwError"></div>
+    </div>
+  </div>
+
+  <!-- ===== モーダル: アプリの使い方 ===== -->
+  <div id="helpModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-body wide help-modal">
+      <button class="close-x" id="helpClose" aria-label="閉じる">×</button>
+      <h3>📖 アプリの使い方</h3>
+      <p class="muted">マイポータルの各メニューでできることをまとめています。<br>左側のメニュー（スマホでは左上の ☰）から各画面に移動できます。</p>
+
+      <div class="help-section">
+        <h4>👤 マイページ</h4>
+        <ul>
+          <li>氏名・所属店舗・役職・メールなど、あなたの基本情報を確認できます。</li>
+          <li>未提出の書類があると上部に黄色いバッジが出ます。タップすると「提出書類」へ移動します。</li>
+          <li>「パスワードを変更する」から、自分でパスワードを変更できます。</li>
+        </ul>
+      </div>
+
+      <div class="help-section">
+        <h4>💬 要望・改善</h4>
+        <ul>
+          <li>会社への要望や改善アイデアを投稿できます。</li>
+          <li><strong>完全匿名</strong>です。誰が書いたかは記録されません。気づいたことを気軽に送ってください。</li>
+        </ul>
+      </div>
+
+      <div class="help-section">
+        <h4>📅 ヘルプ募集</h4>
+        <ul>
+          <li>カレンダーで、人手が足りない日のヘルプ募集を確認できます。</li>
+          <li>日付をタップすると募集の詳細が開きます。手伝える場合は「希望する」で応募できます。</li>
+          <li>募集の投稿は管理者・店長が行います。</li>
+        </ul>
+      </div>
+
+      <div class="help-section">
+        <h4>📢 お知らせ</h4>
+        <ul>
+          <li>会社・店舗からのお知らせを確認できます。重要なお知らせは上部にピン留めされます。</li>
+          <li>お知らせを開くとコメントや、確認リアクション（✅👍🙏👀🎉）が押せます。</li>
+          <li>開いて読むと「既読」として記録されます。</li>
+        </ul>
+      </div>
+
+      <div class="help-section">
+        <h4>📋 提出書類</h4>
+        <ul>
+          <li>自分が提出する必要のある書類と、その提出状況を確認できます。</li>
+          <li>未提出・提出済み・期限超過がひと目で分かります。</li>
+        </ul>
+      </div>
+
+      <div class="help-section" id="helpAdminSection">
+        <h4>👥 社員管理 <span class="badge">管理者のみ</span></h4>
+        <ul>
+          <li>社員の一覧表示と、新規追加ができます。新規追加すると本人へ初回ログイン案内メールが自動送信されます。</li>
+          <li>「メール再送」でパスワードを再発行し、案内メールを送り直せます。</li>
+        </ul>
+      </div>
+
+      <div class="help-section">
+        <h4>🔑 パスワードを忘れたとき</h4>
+        <ul>
+          <li>ログイン画面の「パスワードをお忘れの方はこちら」から社員IDを入力すると、登録メールアドレス宛に一時パスワードが届きます。</li>
+          <li>一時パスワードでログイン後、新しいパスワード（8文字以上）を設定してください。</li>
+          <li>うまくいかない場合は管理者にお問い合わせください。</li>
+        </ul>
+      </div>
+
+      <div class="modal-actions">
+        <button class="primary" id="helpCloseBtn">閉じる</button>
+      </div>
     </div>
   </div>
 

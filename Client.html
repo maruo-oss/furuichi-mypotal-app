@@ -173,6 +173,17 @@ async function onLogout() {
 }
 
 /* =========================================================
+ *  アプリの使い方（ヘルプ）
+ * ========================================================= */
+function openHelpModal() {
+  // 社員管理の説明は管理者のみ表示
+  const adminSec = $('#helpAdminSection');
+  if (adminSec) adminSec.classList.toggle('hidden', !isTrueAdmin_());
+  $('#helpModal').classList.remove('hidden');
+}
+function closeHelpModal() { $('#helpModal').classList.add('hidden'); }
+
+/* =========================================================
  *  パスワードリセット（忘れた方）
  * ========================================================= */
 function openResetModal() {
@@ -1492,6 +1503,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   // ログインフォーム
   bind_('#loginForm', 'submit', onLoginSubmit);
   bind_('#logoutBtn', 'click', onLogout);
+
+  // アプリの使い方
+  bind_('#helpBtn', 'click', openHelpModal);
+  bind_('#helpClose', 'click', closeHelpModal);
+  bind_('#helpCloseBtn', 'click', closeHelpModal);
 
   // パスワードリセット
   bind_('#openResetBtn', 'click', openResetModal);

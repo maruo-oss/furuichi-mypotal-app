@@ -616,6 +616,29 @@
     color: var(--muted);
   }
 
+  /* ===== Help modal (アプリの使い方) ===== */
+  .help-modal { max-height: 85vh; overflow-y: auto; }
+  .help-section {
+    border-top: 1px solid var(--border);
+    padding: 14px 0 4px;
+  }
+  .help-section:first-of-type { border-top: 0; }
+  .help-section h4 {
+    margin: 0 0 6px;
+    font-size: 1rem;
+    display: flex; align-items: center; gap: 8px;
+  }
+  .help-section ul {
+    margin: 0; padding-left: 1.2em;
+    color: var(--ink);
+  }
+  .help-section li {
+    margin: 4px 0;
+    line-height: 1.6;
+    font-size: .92rem;
+  }
+  .help-section li strong { color: var(--accent); }
+
   /* ===== Comments ===== */
   .comments { margin-top: 16px; }
   .comment {
