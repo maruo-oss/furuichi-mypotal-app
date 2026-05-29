@@ -971,7 +971,9 @@ async function onReactionClick_(btn) {
 /** Drive fileId からサムネイル/プレビュー画像URLを生成 */
 function driveImageUrl_(fileId, size) {
   if (!fileId) return '';
-  return `https://drive.google.com/thumbnail?id=${encodeURIComponent(fileId)}&sz=w${size || 400}`;
+  const slash = '/';
+  const base = 'https:' + slash + slash + 'drive.google.com/thumbnail';
+  return base + '?id=' + encodeURIComponent(fileId) + '&sz=w' + (size || 400);
 }
 
 function openLightbox(url) {
