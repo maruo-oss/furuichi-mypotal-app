@@ -373,19 +373,53 @@ function ensureStoreColor_(storeId) {
 }
 
 async function loadHelp() {
-  if (DEMO) {
-    helpCache = DEMO_HELP.slice();
-  } else {
-    const r = await api('listHelpRequests');
-    if (!r.ok) return;
-    helpCache = r.data.list || [];
-  }
+  // 月カーソルは取得の成否に関わらず先に確定させる（失敗時も枠を描けるように）
   if (!helpCalCursor) {
     const now = new Date();
     helpCalCursor = new Date(now.getFullYear(), now.getMonth(), 1);
   }
+
+  let errMsg = '';
+  let errDetail = '';
+  try {
+    if (DEMO) {
+      helpCache = DEMO_HELP.slice();
+    } else {
+      const r = await api('listHelpRequests');
+      if (r && r.ok) {
+        helpCache = r.data.list || [];
+      } else {
+        helpCache = [];
+        const code = (r && r.error && r.error.code) || '(コードなし)';
+        const msg = (r && r.error && r.error.message) || '(メッセージなし)';
+        errMsg = '募集データの取得に失敗しました';
+        errDetail = `code=${code} / ${msg}`;
+        try { errDetail += ' / raw=' + JSON.stringify(r); } catch (_) {}
+        console.error('listHelpRequests failed:', r);
+      }
+    }
+  } catch (e) {
+    helpCache = [];
+    errMsg = 'サーバー呼び出しに失敗しました（関数未デプロイ/例外の可能性）';
+    errDetail = String(e && e.message || e);
+    console.error('listHelpRequests threw:', e);
+  }
+
+  // データ取得に失敗しても、カレンダー枠は必ず描画する（真っ白を防ぐ）
   renderMyHelpStatus();
   renderHelpCalendar();
+
+  if (errMsg) {
+    const cal = $('#helpCalendar');
+    if (cal) {
+      const banner = document.createElement('div');
+      banner.className = 'error-text';
+      banner.style.marginTop = '8px';
+      banner.style.whiteSpace = 'pre-wrap';
+      banner.textContent = '⚠️ ' + errMsg + (errDetail ? '\n詳細: ' + errDetail : '');
+      cal.appendChild(banner);
+    }
+  }
 }
 
 function renderMyHelpStatus() {
